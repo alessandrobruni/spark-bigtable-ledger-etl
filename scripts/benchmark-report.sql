@@ -1,8 +1,8 @@
 -- Benchmark report for one session of scripts/benchmark.cmd (or benchmark.sh).
 -- The scripts run it with sqlcmd -v SESSION=<label>. In DBeaver, replace $(SESSION) with the label the script printed.
 --
---   calc_s          wall time of the four computations: first start to last end (from out.job_audit)
---   sum_of_calcs_s  the four durations added up: what a serial run would take, roughly
+--   calc_s          wall time of the computations: first start to last end (from out.job_audit)
+--   sum_of_calcs_s  the computation durations added up: what a serial run would take, roughly
 --   step_s          the whole runComputations step: read and cache the sources, then calc_s
 --   job_s           the whole job, all five steps
 --
