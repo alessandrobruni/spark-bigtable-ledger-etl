@@ -212,21 +212,36 @@ ledger-app ──► ledger-batch ──► ledger-api
 ├── ledger-app                      entry point, application.yml, profiles, executable jar
 ├── docker-compose.yml              SQL Server + init container
 ├── docker/sqlserver/init.sql       database, schemas, application login
+├── scripts                         benchmark: run script (cmd and sh) and SQL report
 └── docs/images                     README diagrams: SVG + Excalidraw source (open on excalidraw.com)
 ```
 
-## Benchmarks *(planned)*
+## Benchmarks
 
 **Method**
 
 - Same machine and the same seeded data for every run; versions and hardware listed below.
-- Phases measured separately (computation, write, index build) from the Spring Batch job repository.
-- Five runs per scenario, the first one discarded; median, minimum and maximum reported.
+- Timings read from the database, not from the console: step times from the Spring Batch job repository,
+  computation times from `out.job_audit`.
+- Five runs per scenario, the first one discarded as a warm-up; median, minimum and maximum reported.
+- Scenarios alternate run by run, so a laptop that gets warmer slows all of them, not just the last one.
 - Outputs verified with row counts and checksums.
+
+**Run it**
+
+```bash
+scripts\benchmark.cmd             # Windows cmd: 5 runs per mode, parallel and serial alternating
+bash scripts/benchmark.sh         # Linux, macOS, Git Bash
+```
+
+The script runs the FULL job in parallel and with `--ledger.orchestration.force-serial=true`, tags each run with
+job parameters (`bench`, `bench.session`), then prints a report from `scripts/benchmark-report.sql`: `calc_s` is
+the wall time of the four computations, `step_s` adds reading and caching the sources. Run logs go to
+`target/benchmark/`.
 
 **Scenarios**
 
-- Serial vs parallel, with 2-3 data volumes and `local[2]`, `local[4]`, `local[6]`.
+- Serial vs parallel: done for 1 million lines (see Results); next with 10 million lines and `local[2]`, `local[4]`.
 - Spark JDBC writer vs SQL Server bulk copy.
 - Indexes created before vs after loading.
 - FULL vs UPDATE.
@@ -234,7 +249,26 @@ ledger-app ──► ledger-batch ──► ledger-api
 **Hardware:** Dell XPS 15 7590, Intel i7-9750H (6 cores, 12 threads), 32 GB RAM, SSD, Windows 11, on AC power.
 Spark and SQL Server share the same machine; the SQL Server container is limited to 4 CPUs and 6 GB.
 
-Results: *to be added.*
+**Results: serial vs parallel** (5 December 2026, FULL mode, 1.06 million journal lines, `local[6]`;
+4 runs per mode after one warm-up run)
+
+| Mode                | Computations (`calc_s`), median (min-max) | Step incl. reading the sources (`step_s`), median | Whole job (`job_s`), median |
+|---------------------|-------------------------------------------|---------------------------------------------------|-----------------------------|
+| Parallel, at most 3 | 7.8 s (6.2-8.0)                           | 19.6 s                                            | 20.8 s                      |
+| Serial              | 10.1 s (9.5-11.5)                         | 21.9 s                                            | 23.0 s                      |
+
+Numbers as printed by `scripts/benchmark.sh report 20261205-193946`; run logs are not in the repository.
+
+What the numbers say:
+
+- **Parallel saves about 23% on the computations and about 10% on the whole step, not more.** Each Spark query
+  already uses all six cores, so three queries at once mostly share the same cores: every computation gets slower
+  (in parallel the four durations add up to about 19 s, in series to 10 s). The gain comes from filling idle
+  gaps, for example while a single-partition JDBC write keeps only one core busy.
+- **Reading and caching the sources takes about 12 s**, longer than all four computations: it is the next thing
+  to optimize, before adding more parallelism.
+- Small data on one laptop is the hardest case for parallelism. The next scenarios (10 million lines, fewer
+  cores) show whether the gap grows or shrinks.
 
 ## Design notes
 
