@@ -5,12 +5,16 @@ import java.util.List;
 import dev.parallelledger.api.LedgerComputation;
 
 /**
- * The decision for one run: in parallel or in series, how many at once, in which order, and why.
+ * The decision for one run: how many computations at once, in which order, and why.
  * Immutable: decided once before the threads start, then only read.
  */
-public record ExecutionPlan(boolean parallel, int permits, List<LedgerComputation> order, String reason) {
+public record ExecutionPlan(int maxConcurrent, List<LedgerComputation> order, String reason) {
 
     public ExecutionPlan {
         order = List.copyOf(order);
+    }
+
+    public boolean parallel() {
+        return maxConcurrent > 1;
     }
 }

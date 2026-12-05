@@ -36,7 +36,7 @@ flowchart LR
     S1 --> S2[Step 2<br/>Source data checks]
     S2 --> S3[Step 3<br/>Quality checks<br/>balanced entries, FX rates]
     S3 --> R[Step 4<br/>Read sources once<br/>cache in Spark]
-    R --> O{{Parallel orchestration<br/>virtual threads + semaphore}}
+    R --> O{{Parallel orchestration<br/>virtual threads, at most 3 at a time}}
     O --> TB[Trial balance]
     O --> IS[Income statement]
     O --> BS[Balance sheet]
@@ -54,15 +54,17 @@ flowchart LR
 
 - **Explicit parallelism.** `ParallelComputationRunner` starts one virtual thread per computation with
   `Executors.newThreadPerTaskExecutor`, in plain Java, instead of hiding the threads in a Spring Batch split.
-- **Bounded.** A `Semaphore` (`ledger.orchestration.max-concurrent`, default 3) caps how many computations run,
-  and write to SQL Server, at the same time. The fourth one waits for a permit.
-- **Heaviest first.** Each computation declares a relative weight. In parallel the heaviest start first: with
-  3 permits and 4 computations, a light one fills the gap at the end instead of a heavy one starting last.
+- **Bounded, in plan order.** Only the job thread starts computations: up to
+  `ledger.orchestration.max-concurrent` (default 3), then a new one each time one finishes. The limit protects
+  SQL Server from too many concurrent writes.
+- **Heaviest first.** Each computation declares a relative weight. In parallel the heaviest start first: with a
+  limit of 3 and 4 computations, a light one fills the gap at the end instead of a heavy one starting last.
 - **Serial fallback.** `ExecutionPolicy` is plain, immutable Java: below a heap threshold, or when forced by
-  configuration, the computations run one at a time, lightest first (early results, cheap failures).
+  configuration, the plan has a limit of 1 and the same code runs the computations one at a time, lightest first
+  (early results, cheap failures).
 - **Fail-fast.** Results are taken in completion order with an `ExecutorCompletionService`. At the first failure
-  the others are cancelled: their Spark jobs stopped by job tag, their threads interrupted (also the ones still
-  waiting for a permit). The step fails and the job ends as `FAILED`. A Spring Batch split would wait for every
+  the running computations are cancelled (Spark jobs stopped by job tag, threads interrupted) and the pending
+  ones are never started. The step fails and the job ends as `FAILED`. A Spring Batch split would wait for every
   flow to finish before reporting the failure.
 - **No thread left behind.** The executor is closed with try-with-resources: `close()` waits for every thread,
   so nothing is still writing when the step reports its status.
@@ -81,12 +83,12 @@ sequenceDiagram
     participant TB as calc-2 trial-balance
     participant IS as calc-3 income-statement
     participant VAT as calc-4 vat-summary
-    Note over BS,IS: 3 permits taken, heaviest first
-    Note over VAT: waiting for a permit
+    Note over BS,IS: limit 3, heaviest first
+    Note over VAT: pending, not started
     TB-->>J: fails
     J->>BS: cancel Spark jobs by tag + interrupt
     J->>IS: cancel Spark jobs by tag + interrupt
-    J->>VAT: interrupt (never started)
+    Note over VAT: never started
     Note over J: close() waits for all threads, step FAILED
 ```
 
@@ -280,8 +282,15 @@ Results: *to be added.*
   `Dataset.count()`, which would compute the whole dataset a second time.
 - **Virtual threads.** The computation threads spend almost all their time waiting for Spark and SQL Server,
   which is what virtual threads are made for. Since Java 24 (JEP 491) a virtual thread no longer pins its carrier
-  thread inside `synchronized`, which Spark uses in many places. The limit on parallelism is the semaphore, not
-  the number of threads.
+  thread inside `synchronized`, which Spark uses in many places. The limit on parallelism is set by the job
+  thread, not by the number of threads.
+- **No semaphore, on purpose.** The first version started all the virtual threads at once and limited them
+  with a `Semaphore` acquired inside each thread. A test run showed the VAT summary, last in the plan, taking a
+  permit before the income statement: the threads race to reach `acquire()`, and a fair semaphore would not help,
+  because fairness only orders threads that are already waiting. Now the job thread starts the computations
+  itself, one by one in plan order, so the order is guaranteed, no thread sits waiting for a permit, and after a
+  failure the pending computations are simply never started. A semaphore stays the right tool when many
+  threads submit work on their own.
 - **Structured concurrency not used yet.** `StructuredTaskScope` expresses "run these, cancel the rest at the
   first failure" directly, but in Java 25 it is still a preview API. The runner uses stable APIs only; moving to
   it will be a small change once it is final.

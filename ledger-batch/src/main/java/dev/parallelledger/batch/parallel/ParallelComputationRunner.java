@@ -1,7 +1,8 @@
 package dev.parallelledger.batch.parallel;
 
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionService;
@@ -10,7 +11,6 @@ import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.Semaphore;
 import java.util.function.Consumer;
 
 import org.slf4j.Logger;
@@ -23,19 +23,23 @@ import dev.parallelledger.api.RunScope;
 import static dev.parallelledger.api.logging.LogMarkers.MILESTONE;
 
 /**
- * Runs the computations as the policy decides: in parallel with a semaphore and fail-fast, or in series.
- * <p>
- * Parallel run:
+ * Runs the computations as the plan says: at most N at a time, in the plan's order, fail-fast.
  * <ul>
- *   <li>one virtual thread per computation: the threads only wait for Spark, so they cost almost nothing;</li>
- *   <li>a semaphore caps how many computations run at once, to protect the database;</li>
- *   <li>results are taken in completion order; at the first failure the others are cancelled
- *       (their Spark jobs stopped and their threads interrupted) and the step fails;</li>
- *   <li>the executor is closed with try-with-resources: close() waits for every thread, cancelled ones
+ *   <li>Each computation runs in its own virtual thread: the threads only wait for Spark and SQL Server,
+ *       so they cost almost nothing.</li>
+ *   <li>Only the job thread starts computations: first up to the limit, then a new one each time one finishes.
+ *       So the plan's order is respected, and the limit protects the database.</li>
+ *   <li>Results are taken in completion order. At the first failure the running computations are cancelled
+ *       (their Spark jobs stopped, their threads interrupted), the pending ones are never started,
+ *       and the step fails.</li>
+ *   <li>The executor is closed with try-with-resources: close() waits for every thread, cancelled ones
  *       included, so nothing is still writing when the step reports its status.</li>
  * </ul>
- * Java 25 also has structured concurrency (StructuredTaskScope), which expresses this pattern directly,
- * but it is still a preview API, so this class uses a plain ExecutorService.
+ * With a limit of 1 the same code runs the computations one after another (serial plan).
+ * <p>
+ * Why not a Semaphore acquired inside each thread: the threads race to acquire(), so a computation
+ * could take a permit before one submitted earlier (it happened in a test run).
+ * Java 25 also has structured concurrency (StructuredTaskScope), but it is still a preview API.
  */
 public class ParallelComputationRunner {
 
@@ -50,7 +54,7 @@ public class ParallelComputationRunner {
     /**
      * Runs all computations and returns their results.
      *
-     * @param onCompleted called for each successful result, in the caller's thread, as soon as it is available
+     * @param onCompleted called for each successful result, in the job thread, as soon as it is available
      */
     public List<ComputationResult> runAll(List<LedgerComputation> computations, RunScope scope,
                                           Consumer<ComputationResult> onCompleted) {
@@ -58,71 +62,51 @@ public class ParallelComputationRunner {
         log.info(MILESTONE, "Running {} computations {} ({}): {}",
                 computations.size(), plan.parallel() ? "in parallel" : "in series", plan.reason(),
                 plan.order().stream().map(LedgerComputation::name).toList());
-        return plan.parallel()
-                ? runInParallel(plan, scope, onCompleted)
-                : runInSeries(plan, scope, onCompleted);
-    }
 
-    private List<ComputationResult> runInSeries(ExecutionPlan plan, RunScope scope, Consumer<ComputationResult> onCompleted) {
+        Iterator<LedgerComputation> pending = plan.order().iterator();
+        // Only the job thread reads and changes these two: no synchronization needed.
+        Map<Future<ComputationResult>, LedgerComputation> running = new HashMap<>();
         List<ComputationResult> results = new ArrayList<>();
-        for (LedgerComputation computation : plan.order()) {
-            ComputationResult result;
-            try {
-                result = runOne(computation, scope);
-            } catch (RuntimeException e) {
-                throw new ComputationFailedException(computation.name(), e);   // the next ones never start
-            }
-            onCompleted.accept(result);
-            results.add(result);
-        }
-        return results;
-    }
 
-    private List<ComputationResult> runInParallel(ExecutionPlan plan, RunScope scope, Consumer<ComputationResult> onCompleted) {
-        Semaphore permits = new Semaphore(plan.permits());
         try (ExecutorService executor = Executors.newThreadPerTaskExecutor(Thread.ofVirtual().name("calc-", 1).factory())) {
             CompletionService<ComputationResult> completion = new ExecutorCompletionService<>(executor);
-            Map<Future<ComputationResult>, LedgerComputation> running = new LinkedHashMap<>();
-            for (LedgerComputation computation : plan.order()) {
-                Future<ComputationResult> future = completion.submit(() -> {
-                    permits.acquire();               // waits here when the limit is reached
-                    try {
-                        return runOne(computation, scope);
-                    } finally {
-                        permits.release();           // always given back, even when the computation fails
-                    }
-                });
-                running.put(future, computation);
+            while (running.size() < plan.maxConcurrent() && pending.hasNext()) {
+                start(completion, running, pending.next(), scope);
             }
-
-            List<ComputationResult> results = new ArrayList<>();
-            for (int i = 0; i < running.size(); i++) {
-                Future<ComputationResult> done = completion.take();   // the next one to finish, whichever it is
+            while (!running.isEmpty()) {
+                Future<ComputationResult> done = completion.take();    // the next one to finish, whichever it is
+                LedgerComputation finished = running.remove(done);
+                ComputationResult result;
                 try {
-                    ComputationResult result = done.get();
-                    onCompleted.accept(result);
-                    results.add(result);
+                    result = done.get();                               // already finished: does not wait
                 } catch (ExecutionException e) {
-                    LedgerComputation failed = running.get(done);
-                    cancelOthers(running, done);
-                    throw new ComputationFailedException(failed.name(), e.getCause());
+                    cancelAll(running);                                // the pending ones are never started
+                    throw new ComputationFailedException(finished.name(), e.getCause());
                 }
+                if (pending.hasNext()) {
+                    start(completion, running, pending.next(), scope);  // a slot is free: next one in plan order
+                }
+                onCompleted.accept(result);
+                results.add(result);
             }
-            return results;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while waiting for the computations", e);
         }
+        return results;
     }
 
-    private static void cancelOthers(Map<Future<ComputationResult>, LedgerComputation> running,
-                                     Future<ComputationResult> failed) {
+    private static void start(CompletionService<ComputationResult> completion,
+                              Map<Future<ComputationResult>, LedgerComputation> running,
+                              LedgerComputation computation, RunScope scope) {
+        running.put(completion.submit(() -> runOne(computation, scope)), computation);
+    }
+
+    private static void cancelAll(Map<Future<ComputationResult>, LedgerComputation> running) {
         running.forEach((future, computation) -> {
-            if (future != failed && !future.isDone()) {
-                computation.cancel();       // stops its Spark jobs: an interrupt alone would not
-                future.cancel(true);        // interrupts the thread, also one still waiting for a permit
-                log.warn("Cancelled {} after a failure", computation.name());
-            }
+            computation.cancel();       // stops its Spark jobs: an interrupt alone would not
+            future.cancel(true);        // interrupts its thread
+            log.warn("Cancelled {} after a failure", computation.name());
         });
     }
 
