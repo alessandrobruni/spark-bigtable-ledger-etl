@@ -1,10 +1,12 @@
 # spark-parallel-ledger-etl
 
 A Spring Batch job that runs four independent accounting computations **in parallel on a single Apache Spark
-session** and bulk-loads the results into SQL Server.
+session** and writes the results to SQL Server.
 
 It is a portfolio project about **explicit Java concurrency around a data pipeline**: bounded parallelism,
 fail-fast cancellation, a serial fallback policy, and benchmarks that anyone can reproduce.
+
+![Pipeline: source data, checks in order, four calculations in parallel on one SparkSession, report and audit](docs/images/pipeline.svg)
 
 > **Status: work in progress.** The job runs end to end; sections marked *(planned)* describe what comes next.
 > See the [Roadmap](#roadmap).
@@ -29,21 +31,7 @@ and when running them one after another is actually faster.
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    P[Job parameters<br/>mode, period, entity] --> V[Parameter validation]
-    V --> S1[Step 1<br/>Ensure output schema]
-    S1 --> S2[Step 2<br/>Source data checks]
-    S2 --> S3[Step 3<br/>Quality checks<br/>balanced entries, FX rates]
-    S3 --> R[Step 4<br/>Read sources once<br/>cache in Spark]
-    R --> O{{Parallel orchestration<br/>virtual threads, at most 3 at a time}}
-    O --> TB[Trial balance]
-    O --> IS[Income statement]
-    O --> BS[Balance sheet]
-    O --> VAT[VAT summary]
-    TB & IS & BS & VAT --> A[(out.job_audit)]
-    A --> S5[Step 5<br/>Report]
-```
+![Architecture: a JVM with Spring Batch and Spark, and SQL Server in Docker, on one laptop](docs/images/architecture.svg)
 
 - One `SparkSession` (local mode) shared by all computations.
 - Sources are read once from SQL Server with a partitioned JDBC read and cached in Spark memory.
@@ -51,6 +39,8 @@ flowchart LR
 - Spring Batch metadata lives in SQL Server, in its own schema (`batch`).
 
 ## Concurrency design
+
+![Concurrency: the same four calculations in series, in parallel with a limit of 3, and in a fail-fast run](docs/images/concurrency.svg)
 
 - **Explicit parallelism.** `ParallelComputationRunner` starts one virtual thread per computation with
   `Executors.newThreadPerTaskExecutor`, in plain Java, instead of hiding the threads in a Spring Batch split.
@@ -119,7 +109,7 @@ sequenceDiagram
 | Spring Boot     | 4.1.3                       |
 | Spring Batch    | 6.0                         |
 | Apache Spark    | 4.2.1 (Scala 2.13, local mode) |
-| SQL Server      | 2022, in Docker             |
+| SQL Server      | 2022 CU27, in Docker        |
 | Build           | Maven 3.9.11 via Maven Wrapper |
 
 ## Getting started
@@ -184,6 +174,7 @@ Local settings live in `.env` (git-ignored), read by both Docker Compose and Spr
 |-----------------------------|------------------------------------------------------|
 | `MSSQL_SA_PASSWORD`         | SQL Server administrator password                    |
 | `APP_DB_PASSWORD`           | Password of the application login `ledger_app`       |
+| `SQLSERVER_IMAGE_TAG`       | SQL Server image tag, pinned (default `2022-CU27-GDR2-ubuntu-22.04`) |
 | `SQLSERVER_CPUS`            | CPU limit of the SQL Server container                |
 | `SQLSERVER_MEM_LIMIT`       | Memory limit of the SQL Server container             |
 | `SQLSERVER_MEMORY_LIMIT_MB` | SQL Server's own memory cap, below the container limit |
@@ -220,7 +211,8 @@ ledger-app ──► ledger-batch ──► ledger-api
 ├── ledger-batch                    Spring Batch: job, checks, parallel runner and policy, audit (+ output schema)
 ├── ledger-app                      entry point, application.yml, profiles, executable jar
 ├── docker-compose.yml              SQL Server + init container
-└── docker/sqlserver/init.sql       database, schemas, application login
+├── docker/sqlserver/init.sql       database, schemas, application login
+└── docs/images                     README diagrams: SVG + Excalidraw source (open on excalidraw.com)
 ```
 
 ## Benchmarks *(planned)*
