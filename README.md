@@ -1,22 +1,42 @@
 # spark-parallel-ledger-etl
 
-A Spring Batch job that runs four independent accounting computations **in parallel on a single Apache Spark
+A Spring Batch job that runs five independent accounting computations **in parallel on a single Apache Spark
 session** and writes the results to SQL Server.
 
 It is a portfolio project about **explicit Java concurrency around a data pipeline**: bounded parallelism,
 fail-fast cancellation, a serial fallback policy, and benchmarks that anyone can reproduce.
 
-![Pipeline: source data, checks in order, four calculations in parallel on one SparkSession, report and audit](docs/images/pipeline.svg)
+![Pipeline: source data, checks in order, five calculations in parallel on one SparkSession, every write through the write strategy chosen at startup (JDBC batch or bulk copy), report and audit](docs/images/pipeline.svg)
 
 > **Status: work in progress.** The job runs end to end; sections marked *(planned)* describe what comes next.
 > See the [Roadmap](#roadmap).
+
+## At a glance
+
+FULL run on one laptop: 1.06 million journal lines, five computations, the million-row detail output included
+(5 December 2026, one run per mode on a warm database; details in [Benchmarks](#benchmarks)).
+
+| Mode                                       | Whole job  | vs serial with batched INSERTs |
+|--------------------------------------------|------------|--------------------------------|
+| Serial, batched INSERTs (`jdbc-batch`)     | 276 s      | 1.0x                           |
+| Parallel (max 3), batched INSERTs          | 278 s      | 1.0x                           |
+| Serial, driver bulk copy (`bulk-copy`)     | 75 s       | 3.7x                           |
+| **Parallel (max 3), driver bulk copy**     | **68 s**   | **4.0x**                       |
+
+- **The bulk copy is the big lever.** The million-row detail output dominates the job, and the bulk protocol
+  writes it about five times faster than batched INSERTs.
+- **Parallelism pays only when there is something to overlap.** With batched INSERTs one 250-second write is
+  about 90% of the job: running the four small computations next to it gains nothing. With bulk copy the same
+  overlap saves 9%.
+- **Together: from 4 min 36 s to 1 min 8 s.** The write method is chosen in `application.yml` (Strategy
+  pattern), the parallelism in `ledger.orchestration`, without changing code.
 
 ## What it does
 
 The source is an invented general ledger in SQL Server (schema `src`): legal entities, a chart of accounts,
 daily exchange rates and millions of journal lines, generated deterministically.
 
-The job produces four outputs (schema `out`):
+The job produces five outputs (schema `out`):
 
 | Output           | Content                                                      |
 |------------------|--------------------------------------------------------------|
@@ -24,8 +44,9 @@ The job produces four outputs (schema `out`):
 | Income statement | Monthly revenue and expenses per entity                      |
 | Balance sheet    | Assets, liabilities and equity at the end of the period      |
 | VAT summary      | Taxable amount and VAT per rate and period                   |
+| Journal lines in EUR | Every journal line with its amount at the daily exchange rate: about 1 million rows, the detail-level output where the write method matters |
 
-The four computations do not depend on each other, so they can run at the same time on a shared Spark session.
+The five computations do not depend on each other, so they can run at the same time on a shared Spark session.
 The interesting part is controlling that concurrency: how many run together, what happens when one fails,
 and when running them one after another is actually faster.
 
@@ -35,20 +56,22 @@ and when running them one after another is actually faster.
 
 - One `SparkSession` (local mode) shared by all computations.
 - Sources are read once from SQL Server with a partitioned JDBC read and cached in Spark memory.
-- Each computation is a Spark SQL query; results are written with Spark's JDBC writer (see [Load modes](#load-modes)).
+- Each computation is a Spark SQL query; results go through one of two write strategies, chosen in
+  `application.yml` (see [Load modes](#load-modes)).
 - Spring Batch metadata lives in SQL Server, in its own schema (`batch`).
 
 ## Concurrency design
 
-![Concurrency: the same four calculations in series, in parallel with a limit of 3, and in a fail-fast run](docs/images/concurrency.svg)
+![Concurrency: the same five calculations in series, in parallel with a limit of 3, and in a fail-fast run](docs/images/concurrency.svg)
 
 - **Explicit parallelism.** `ParallelComputationRunner` starts one virtual thread per computation with
   `Executors.newThreadPerTaskExecutor`, in plain Java, instead of hiding the threads in a Spring Batch split.
 - **Bounded, in plan order.** Only the job thread starts computations: up to
   `ledger.orchestration.max-concurrent` (default 3), then a new one each time one finishes. The limit protects
   SQL Server from too many concurrent writes.
-- **Heaviest first.** Each computation declares a relative weight. In parallel the heaviest start first: with a
-  limit of 3 and 4 computations, a light one fills the gap at the end instead of a heavy one starting last.
+- **Heaviest first.** Each computation declares a relative weight. In parallel the heaviest start first: the
+  million-row journal output starts at once, and the light ones fill the free slots around it instead of a
+  heavy one starting last.
 - **Serial fallback.** `ExecutionPolicy` is plain, immutable Java: below a heap threshold, or when forced by
   configuration, the plan has a limit of 1 and the same code runs the computations one at a time, lightest first
   (early results, cheap failures).
@@ -72,16 +95,17 @@ What happens when a computation fails:
 ```mermaid
 sequenceDiagram
     participant J as Step 4 (job thread)
-    participant BS as calc-1 balance-sheet
-    participant TB as calc-2 trial-balance
-    participant IS as calc-3 income-statement
-    participant VAT as calc-4 vat-summary
-    Note over BS,IS: limit 3, heaviest first
-    Note over VAT: pending, not started
+    participant JL as calc-1 journal-line-eur
+    participant BS as calc-2 balance-sheet
+    participant TB as calc-3 trial-balance
+    participant IS as income-statement
+    participant VAT as vat-summary
+    Note over JL,TB: limit 3, heaviest first
+    Note over IS,VAT: pending, not started
     TB-->>J: fails
+    J->>JL: cancel Spark jobs by tag + interrupt
     J->>BS: cancel Spark jobs by tag + interrupt
-    J->>IS: cancel Spark jobs by tag + interrupt
-    Note over VAT: never started
+    Note over IS,VAT: never started
     Note over J: close() waits for all threads, step FAILED
 ```
 
@@ -89,7 +113,7 @@ sequenceDiagram
 
 | Run | Output replaced | How |
 |-----|-----------------|-----|
-| `mode=FULL` | whole tables | `TRUNCATE`, then parallel JDBC inserts |
+| `mode=FULL` | whole tables | `TRUNCATE`, then the write strategy (batched INSERTs or bulk copy) |
 | `mode=UPDATE period=2025-11` | one month | staging table, then `DELETE` + `INSERT ... SELECT` in **one transaction** |
 | `entity=IT01` (with either mode) | one company | same as UPDATE, filtered by entity |
 
@@ -98,8 +122,9 @@ sequenceDiagram
 - **Slices are replaced atomically.** Spark writes the new rows to a staging table in parallel; then one
   transaction deletes the old slice and copies the new one in. Until the commit, readers see the old data, and a
   failure leaves the table as it was.
-- **Writers.** Spark's standard JDBC writer (batched inserts) is implemented. A SQL Server bulk copy writer
-  (native bulk protocol, table lock on heap tables) is planned, to be compared in the benchmarks.
+- **Writers.** Two write strategies, chosen with `ledger.io.write-method`: batched INSERTs over several
+  connections (`jdbc-batch`) or the driver's bulk copy over one connection (`bulk-copy`). An own bulk copy writer
+  (heap tables, table lock, parallel loads) is planned as a third strategy.
 
 ## Tech stack
 
@@ -188,7 +213,7 @@ Main application settings (`ledger-app/src/main/resources/application.yml`):
 | `ledger.orchestration.force-serial`       | false      | always one at a time (benchmarks)               |
 | `ledger.io.read-partitions`               | 6          | parallel JDBC reads of the journal lines        |
 | `ledger.io.write-method`                  | bulk-copy  | how rows are written: `jdbc-batch` or `bulk-copy` |
-| `ledger.io.write-partitions`              | 4          | JDBC connections per table (`jdbc-batch` only)  |
+| `ledger.io.write-partitions`              | 4          | max JDBC connections per table (`jdbc-batch` only) |
 | `ledger.io.batch-size`                    | 10000      | rows per insert batch                           |
 | `ledger.spark.master`                     | local[6]   | Spark worker threads                            |
 
@@ -208,7 +233,7 @@ ledger-app ──► ledger-batch ──► ledger-api
 .
 ├── pom.xml                         parent: versions, Spark JVM options, module list
 ├── ledger-api                      contract, plain Java: LedgerComputation, RunResources, RunScope, log markers
-├── ledger-etl                      Spark: SparkSession, generator, source cache, 4 computations (+ SQL), writers
+├── ledger-etl                      Spark: SparkSession, generator, source cache, 5 computations (+ SQL), write strategies
 ├── ledger-batch                    Spring Batch: job, checks, parallel runner and policy, audit (+ output schema)
 ├── ledger-app                      entry point, application.yml, profiles, executable jar
 ├── docker-compose.yml              SQL Server + init container
@@ -223,65 +248,89 @@ ledger-app ──► ledger-batch ──► ledger-api
 
 - Same machine and the same seeded data for every run; versions and hardware listed below.
 - Timings read from the database, not from the console: step times from the Spring Batch job repository,
-  computation times from `out.job_audit`.
-- Five runs per scenario, the first one discarded as a warm-up; median, minimum and maximum reported.
-- Scenarios alternate run by run, so a laptop that gets warmer slows all of them, not just the last one.
-- Outputs verified with row counts and checksums.
+  computation times from `out.job_audit`, write times from `out.write_audit`.
+- Modes alternate run by run, so a laptop that gets warmer slows all of them, not just the last one.
+- By default five runs per mode, the first one discarded as a warm-up (SQL Server and OS caches still cold);
+  median, minimum and maximum reported.
 
 **Run it**
 
 ```bash
-scripts\benchmark.cmd             # Windows cmd: 5 runs per mode, parallel and serial alternating
-bash scripts/benchmark.sh         # Linux, macOS, Git Bash
+scripts\benchmark.cmd [runs]       # Windows cmd: four modes alternating, 5 runs per mode by default
+bash scripts/benchmark.sh [runs]   # Linux, macOS, Git Bash
 ```
 
-The script runs the FULL job in parallel and with `--ledger.orchestration.force-serial=true`, tags each run with
-job parameters (`bench`, `bench.session`), then prints a report from `scripts/benchmark-report.sql`: `calc_s` is
-the wall time of the four computations, `step_s` adds reading and caching the sources. Run logs go to
+The script runs the FULL job in four modes: parallel or serial (`--ledger.orchestration.force-serial`), each
+with `--ledger.io.write-method=jdbc-batch` and `bulk-copy`. It tags each run with job parameters (`bench`,
+`bench.session`), then prints a report from `scripts/benchmark-report.sql`: `calc_s` is the wall time of the
+computations, `step_s` adds reading and caching the sources, `job_s` is the whole job. Run logs go to
 `target/benchmark/`.
-
-**Scenarios**
-
-- Serial vs parallel: done for 1 million lines (see Results); next with 10 million lines and `local[2]`, `local[4]`.
-- Spark JDBC writer vs SQL Server bulk copy.
-- Indexes created before vs after loading.
-- FULL vs UPDATE.
 
 **Hardware:** Dell XPS 15 7590, Intel i7-9750H (6 cores, 12 threads), 32 GB RAM, SSD, Windows 11, on AC power.
 Spark and SQL Server share the same machine; the SQL Server container is limited to 4 CPUs and 6 GB.
 
-**Results: serial vs parallel** (5 December 2026, FULL mode, 1.06 million journal lines, `local[6]`;
-4 runs per mode after one warm-up run)
+**Results: four modes** (5 December 2026, FULL mode, 1.06 million journal lines, five computations, `local[6]`;
+one run per mode on a warm database, session `20261205-212119`)
 
-| Mode                | Computations (`calc_s`), median (min-max) | Step incl. reading the sources (`step_s`), median | Whole job (`job_s`), median |
-|---------------------|-------------------------------------------|---------------------------------------------------|-----------------------------|
-| Parallel, at most 3 | 7.8 s (6.2-8.0)                           | 19.6 s                                            | 20.8 s                      |
-| Serial              | 10.1 s (9.5-11.5)                         | 21.9 s                                            | 23.0 s                      |
-
-Numbers as printed by `scripts/benchmark.sh report 20261205-193946`; run logs are not in the repository.
+| Mode                    | Journal lines EUR (1M rows) | Other four computations    | Step incl. reading the sources | Whole job |
+|-------------------------|-----------------------------|----------------------------|--------------------------------|-----------|
+| Serial, `jdbc-batch`    | 250.9 s                     | 9.7 s, one after another   | 275.1 s                        | 276.2 s   |
+| Parallel, `jdbc-batch`  | 263.9 s                     | 4.5-7.6 s each, alongside  | 277.3 s                        | 278.4 s   |
+| Serial, `bulk-copy`     | 49.5 s                      | 10.4 s, one after another  | 74.2 s                         | 75.3 s    |
+| Parallel, `bulk-copy`   | 53.1 s                      | 2.2-6.7 s each, alongside  | 67.3 s                         | 68.4 s    |
 
 What the numbers say:
 
-- **Parallel saves about 23% on the computations and about 10% on the whole step, not more.** Each Spark query
-  already uses all six cores, so three queries at once mostly share the same cores: every computation gets slower
-  (in parallel the four durations add up to about 19 s, in series to 10 s). The gain comes from filling idle
-  gaps, for example while a single-partition JDBC write keeps only one core busy.
-- **Reading and caching the sources takes about 12 s**, longer than all four computations: it is the next thing
-  to optimize, before adding more parallelism.
-- Small data on one laptop is the hardest case for parallelism. The next scenarios (10 million lines, fewer
-  cores) show whether the gap grows or shrinks.
+- **Bulk copy cuts the job by three quarters** (276 s to 75 s in series, 278 s to 68 s in parallel), because
+  the detail write is most of the job.
+- **With batched INSERTs, parallel gains nothing.** The part that can overlap, the four small computations, is
+  about 4% of the job (Amdahl's law), and the big write gets slower when it shares the cores and SQL Server with
+  them (251 s to 264 s).
+- **With bulk copy, parallel saves 9%** (75.3 s to 68.4 s): the small computations are now a sixth of the
+  computation time, and running them next to the write hides them.
+- **Reading and caching the sources (13-14 s) is now a fifth of the fastest job**: the next thing to optimize.
+- These are single runs: differences of a few seconds are within noise, the 4x is not. Five runs per mode come
+  next.
 
-**First test: loading the source data** (generator, 1.06 million journal lines into a table with its primary key
-and one secondary index; single runs, to be repeated with the method above)
+**Write methods, table by table** (`SELECT * FROM out.write_comparison`, FULL writes)
 
-| Writer                                                          | Writers per table | Time   | Rows per second |
-|-----------------------------------------------------------------|-------------------|--------|-----------------|
-| Spark JDBC writer, batched INSERTs (10,000 rows per batch)      | 4                 | 258 s  | about 4,100     |
-| Same writer, driver bulk copy (`useBulkCopyForBatchInsert=true`) | 1                 | 47 s   | about 22,700    |
-| Same writer, driver bulk copy                                   | 4                 | fails with error 4891 | - |
+| Table                         | Rows      | `jdbc-batch`, 4 connections | `bulk-copy`, 1 connection | Bulk speedup |
+|-------------------------------|-----------|-----------------------------|---------------------------|--------------|
+| `src.journal_line` (generator) | 1,059,669 | 248 s · 4,272 rows/s        | 47.4 s · 22,333 rows/s    | **5.2x**     |
+| `out.journal_line_eur` (job)   | 1,059,669 | 247.9 s · 4,275 rows/s      | 48.2 s · 22,002 rows/s    | **5.1x**     |
+| Small tables (8 to 3,650 rows) | -         | 0.3 to 7.9 s                | 0.4 to 9.0 s              | 0.8x to 1.7x |
 
-One bulk writer beats four batched-INSERT writers by about 5 times: the write protocol matters more than the
-number of writers. `ledger.io.write-method` switches between the two, for the generator and the job outputs.
+- **On a million rows the protocol matters more than the number of connections.** One bulk copy connection is
+  five times faster than four connections sending batched INSERTs, with the same result on two different tables.
+- **On small tables there is no real difference.** Fixed costs dominate (connection, table metadata, starting a
+  Spark job). The measured time also includes the computation itself, because Spark is lazy and the write is
+  the action that runs the query: on the small outputs it is mostly computation, on the detail output (a join on
+  cached data) almost all writing.
+- **Bulk copy with four connections fails** with error 4891 (see [Design notes](#design-notes)), so the bulk
+  strategy uses one connection per table.
+
+### Lessons from the logs
+
+- **One connection instead of four.** The first JDBC run of the detail output took 753 s. The log showed a
+  single task for the whole write (`Finished task 0.0 in stage 19.0 ... (1/1)`). Spark had broadcast the wrong
+  side of the join: the cache of the exchange rates was not filled yet, so its size was unknown and taken as very
+  large, while the filled cache of the journal lines looked small. Spark copied the million lines to every task
+  and streamed the rates table, which has a single partition, so the result had a single partition too. The fix:
+  fill every cache before the computations start, and a `BROADCAST(f)` hint in the query. 753 s became 248 s.
+- **Four connections, three times faster, not four.** The journal lines are read in six partitions and the write
+  packs them into four; `coalesce` cannot split a partition, so two writers get a third of the rows each and two
+  a sixth. The log confirms it: two write tasks took about 134 s, the other two about 261 s. The slowest writers
+  carry a third of the rows, so 3x is the ceiling, and 3.0x is what was measured.
+  Read partitions should be a multiple of write partitions; that is the next experiment.
+- **The audit records the configuration, not what happened.** `writers` in `out.write_audit` is the configured
+  maximum: the run with a single connection still recorded 4. The real number is the task count in the Spark log.
+
+**Earlier result, before the detail output:** with only the four aggregate computations and batched INSERTs,
+parallel saved about 23% on the computations and 10% on the whole step (session `20261205-193946`, four runs
+per mode). Each Spark query already uses all six cores, so queries running at the same time mostly share them.
+
+**Next scenarios:** five runs per mode, 10 million lines, `local[2]` and `local[4]`, read and write partitions
+in a multiple ratio, indexes created before vs after loading, FULL vs UPDATE.
 
 ## Design notes
 
@@ -349,9 +398,11 @@ number of writers. `ledger.io.write-method` switches between the two, for the ge
 - **Cancellation by job tag.** Interrupting a thread does not stop the Spark jobs it started: they keep running
   on Spark's own threads. Each computation tags its jobs (`ledger-<name>`) and `cancel()` calls
   `cancelJobsWithTag`, so exactly that computation's jobs stop.
-- **Read once, compute four times.** The source tables are read once, cached in Spark memory and materialized
-  before the threads start. The four computations read from memory, and SQL Server serves one read instead of
-  four. The cache is released in a `finally` block, also when a computation fails.
+- **Read once, compute five times.** The source tables are read once, cached in Spark memory and materialized
+  with `count()` in the job thread before the computations start. The computations read from memory, and SQL
+  Server serves one read instead of five. Filling every cache up front also gives the optimizer the real table
+  sizes (see [lessons from the logs](#lessons-from-the-logs)). The cache is released in a `finally` block, also
+  when a computation fails.
 - **Audit written by the job thread.** Each result goes to `out.job_audit` as soon as its computation finishes,
   from the completion loop in the job thread, not from the workers. The report step reads the audit back, so
   the numbers it prints come from the database.
@@ -369,7 +420,9 @@ number of writers. `ledger.io.write-method` switches between the two, for the ge
 - [x] Write strategies chosen in `application.yml`: batched INSERTs or the driver's bulk copy
 - [ ] Third write strategy, own SQL Server bulk copy writer: heap tables, table lock, parallel loads, indexes built afterwards
 - [ ] Integration tests: Testcontainers, fault injection
-- [ ] Benchmarks
+- [x] Detail-level output (1 million rows), to compare the write methods on real volume
+- [x] Benchmarks, first round: serial vs parallel, batched INSERTs vs bulk copy
+- [ ] Benchmarks: five runs per mode, 10 million lines, fewer cores
 - [ ] Observability: JSON logs, metrics and traces with OpenTelemetry (one span per computation, to see them overlap)
 - [ ] CI with GitHub Actions
 
