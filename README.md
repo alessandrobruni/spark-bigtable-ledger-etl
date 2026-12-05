@@ -6,7 +6,7 @@ session** and bulk-loads the results into SQL Server.
 It is a portfolio project about **explicit Java concurrency around a data pipeline**: bounded parallelism,
 fail-fast cancellation, a serial fallback policy, and benchmarks that anyone can reproduce.
 
-> **Status: work in progress.** Sections marked *(planned)* describe the target design, not code that exists yet.
+> **Status: work in progress.** The job runs end to end; sections marked *(planned)* describe what comes next.
 > See the [Roadmap](#roadmap).
 
 ## What it does
@@ -27,7 +27,7 @@ The four computations do not depend on each other, so they can run at the same t
 The interesting part is controlling that concurrency: how many run together, what happens when one fails,
 and when running them one after another is actually faster.
 
-## Architecture *(planned)*
+## Architecture
 
 ```mermaid
 flowchart LR
@@ -35,44 +35,76 @@ flowchart LR
     V --> S1[Step 1<br/>Ensure output schema]
     S1 --> S2[Step 2<br/>Source data checks]
     S2 --> S3[Step 3<br/>Quality checks<br/>balanced entries, FX rates]
-    S3 --> S4{{Step 4<br/>Parallel orchestration}}
-    S4 --> TB[Trial balance]
-    S4 --> IS[Income statement]
-    S4 --> BS[Balance sheet]
-    S4 --> VAT[VAT summary]
-    TB & IS & BS & VAT --> S5[Step 5<br/>Report and audit]
+    S3 --> R[Step 4<br/>Read sources once<br/>cache in Spark]
+    R --> O{{Parallel orchestration<br/>virtual threads + semaphore}}
+    O --> TB[Trial balance]
+    O --> IS[Income statement]
+    O --> BS[Balance sheet]
+    O --> VAT[VAT summary]
+    TB & IS & BS & VAT --> A[(out.job_audit)]
+    A --> S5[Step 5<br/>Report]
 ```
 
 - One `SparkSession` (local mode) shared by all computations.
-- Sources are read from SQL Server with partitioned JDBC reads.
-- Results are written by one of two interchangeable writers (see [Load modes](#load-modes-planned)).
+- Sources are read once from SQL Server with a partitioned JDBC read and cached in Spark memory.
+- Each computation is a Spark SQL query; results are written with Spark's JDBC writer (see [Load modes](#load-modes)).
 - Spring Batch metadata lives in SQL Server, in its own schema (`batch`).
 
-## Concurrency design *(planned)*
+## Concurrency design
 
-- **Explicit parallelism.** The orchestration step submits the four computations to an `ExecutorService`
-  (or virtual threads) in plain Java, instead of hiding the threads in framework configuration.
-- **Bounded.** A semaphore caps how many computations run at once, to protect the database from too many
-  concurrent bulk loads.
-- **Serial fallback.** An immutable, configurable policy switches to sequential execution above a resource
-  threshold, smallest computation first.
-- **Fail-fast.** The first failure cancels the other computations and the job ends as `FAILED`. The README will
-  compare this with a Spring Batch split, which waits for every flow to finish.
-- **Fair scheduling.** Each computation runs in its own Spark FAIR scheduler pool, so cores freed by a finished
-  computation go to the ones still running.
-- **Stateless components.** Each computation returns its result; shared beans hold no mutable state.
+- **Explicit parallelism.** `ParallelComputationRunner` starts one virtual thread per computation with
+  `Executors.newThreadPerTaskExecutor`, in plain Java, instead of hiding the threads in a Spring Batch split.
+- **Bounded.** A `Semaphore` (`ledger.orchestration.max-concurrent`, default 3) caps how many computations run,
+  and write to SQL Server, at the same time. The fourth one waits for a permit.
+- **Heaviest first.** Each computation declares a relative weight. In parallel the heaviest start first: with
+  3 permits and 4 computations, a light one fills the gap at the end instead of a heavy one starting last.
+- **Serial fallback.** `ExecutionPolicy` is plain, immutable Java: below a heap threshold, or when forced by
+  configuration, the computations run one at a time, lightest first (early results, cheap failures).
+- **Fail-fast.** Results are taken in completion order with an `ExecutorCompletionService`. At the first failure
+  the others are cancelled: their Spark jobs stopped by job tag, their threads interrupted (also the ones still
+  waiting for a permit). The step fails and the job ends as `FAILED`. A Spring Batch split would wait for every
+  flow to finish before reporting the failure.
+- **No thread left behind.** The executor is closed with try-with-resources: `close()` waits for every thread,
+  so nothing is still writing when the step reports its status.
+- **Fair scheduling.** Each computation runs its Spark jobs in its own FAIR pool (`fairscheduler.xml`), so the
+  cores are shared between the computations running at the same time, and cores freed by a finished one go to
+  the others.
+- **Stateless components.** Computations are singletons without mutable fields: everything a run needs comes in
+  as a parameter, and results go back through the `Future`, never through shared fields.
 
-## Load modes *(planned)*
+What happens when a computation fails:
 
-- **FULL**: drop indexes, truncate, bulk load, rebuild indexes.
-- **UPDATE**: recompute a single period into a staging table, then delete and re-insert that period in one
-  transaction.
+```mermaid
+sequenceDiagram
+    participant J as Step 4 (job thread)
+    participant BS as calc-1 balance-sheet
+    participant TB as calc-2 trial-balance
+    participant IS as calc-3 income-statement
+    participant VAT as calc-4 vat-summary
+    Note over BS,IS: 3 permits taken, heaviest first
+    Note over VAT: waiting for a permit
+    TB-->>J: fails
+    J->>BS: cancel Spark jobs by tag + interrupt
+    J->>IS: cancel Spark jobs by tag + interrupt
+    J->>VAT: interrupt (never started)
+    Note over J: close() waits for all threads, step FAILED
+```
 
-Two writers, compared in the benchmarks:
+## Load modes
 
-- Spark's standard JDBC writer (batched inserts);
-- SQL Server bulk copy per partition (native bulk protocol, table lock on heap tables, capped number of
-  concurrent connections).
+| Run | Output replaced | How |
+|-----|-----------------|-----|
+| `mode=FULL` | whole tables | `TRUNCATE`, then parallel JDBC inserts |
+| `mode=UPDATE period=2025-11` | one month | staging table, then `DELETE` + `INSERT ... SELECT` in **one transaction** |
+| `entity=IT01` (with either mode) | one company | same as UPDATE, filtered by entity |
+
+- **UPDATE reads history up to the end of the month**, because the balance sheet is cumulative; the monthly
+  outputs use only the lines of that month.
+- **Slices are replaced atomically.** Spark writes the new rows to a staging table in parallel; then one
+  transaction deletes the old slice and copies the new one in. Until the commit, readers see the old data, and a
+  failure leaves the table as it was.
+- **Writers.** Spark's standard JDBC writer (batched inserts) is implemented. A SQL Server bulk copy writer
+  (native bulk protocol, table lock on heap tables) is planned, to be compared in the benchmarks.
 
 ## Tech stack
 
@@ -110,6 +142,29 @@ then the application exits. For a larger dataset (about 10 million lines):
 
 The data is deterministic: the same seed always produces the same rows, whatever the number of cores.
 
+### Run the job
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments="mode=FULL"                        # everything
+./mvnw spring-boot:run -Dspring-boot.run.arguments="mode=UPDATE period=2025-11"       # one month
+./mvnw spring-boot:run -Dspring-boot.run.arguments="mode=FULL entity=IT01"            # one company
+```
+
+| Parameter | Values | Rule |
+|-----------|--------|------|
+| `mode`    | `FULL`, `UPDATE` | required |
+| `period`  | `yyyy-MM` | required with `UPDATE`, rejected with `FULL` |
+| `entity`  | entity code, e.g. `IT01` | optional |
+
+Invalid parameters stop the job before it starts, with a message that says what is wrong.
+The process exit code is 0 when the job completes, 1 otherwise.
+
+Settings can be changed for one run with `--` arguments, for example to compare serial and parallel:
+
+```bash
+./mvnw spring-boot:run -Dspring-boot.run.arguments="mode=FULL --ledger.orchestration.force-serial=true"
+```
+
 **Running from an IDE:** copy the JVM options listed in the `spark.jvm.args` property of `pom.xml` into the run
 configuration. Spark needs them to access JDK internals on Java 17 and later.
 
@@ -128,20 +183,39 @@ Local settings live in `.env` (git-ignored), read by both Docker Compose and Spr
 | `SQLSERVER_MEM_LIMIT`       | Memory limit of the SQL Server container             |
 | `SQLSERVER_MEMORY_LIMIT_MB` | SQL Server's own memory cap, below the container limit |
 
+Main application settings (`ledger-app/src/main/resources/application.yml`):
+
+| Property                                  | Default    | Purpose                                         |
+|-------------------------------------------|------------|-------------------------------------------------|
+| `ledger.orchestration.max-concurrent`     | 3          | computations running at the same time           |
+| `ledger.orchestration.serial-below-heap-mb` | 2048     | below this JVM heap, run one at a time          |
+| `ledger.orchestration.force-serial`       | false      | always one at a time (benchmarks)               |
+| `ledger.io.read-partitions`               | 6          | parallel JDBC reads of the journal lines        |
+| `ledger.io.write-partitions`              | 4          | JDBC connections per output table               |
+| `ledger.io.batch-size`                    | 10000      | rows per insert batch                           |
+| `ledger.spark.master`                     | local[6]   | Spark worker threads                            |
+
 ## Project structure
+
+Four Maven modules. The dependency direction is the point: **the batch module has no Spark dependency**.
+It runs computations through the `LedgerComputation` interface; the Spark implementations live in the etl
+module, and the app module wires them together. So the concurrency logic can be unit-tested with fake
+computations, without starting Spark, and Maven rejects any accidental import across the boundary.
+
+```text
+ledger-app ──► ledger-batch ──► ledger-api
+     └───────► ledger-etl ────► ledger-api
+```
 
 ```text
 .
-├── docker-compose.yml                  SQL Server + init container
-├── docker/sqlserver/init.sql           database, schemas, application login
-├── src/main/java/dev/parallelledger/etl
-│   ├── spark/                          SparkSession bean and its typed settings
-│   └── generator/                      synthetic source data ("generate" profile)
-├── src/main/resources
-│   ├── application.yml                 datasource, Spark and generator settings
-│   ├── db/source-schema.sql            source tables (src)
-│   └── generator/*.sql                 the generated data, written in Spark SQL
-└── pom.xml
+├── pom.xml                         parent: versions, Spark JVM options, module list
+├── ledger-api                      contract, plain Java: LedgerComputation, RunResources, RunScope, log markers
+├── ledger-etl                      Spark: SparkSession, generator, source cache, 4 computations (+ SQL), writer
+├── ledger-batch                    Spring Batch: job, checks, parallel runner and policy, audit (+ output schema)
+├── ledger-app                      entry point, application.yml, profiles, executable jar
+├── docker-compose.yml              SQL Server + init container
+└── docker/sqlserver/init.sql       database, schemas, application login
 ```
 
 ## Benchmarks *(planned)*
@@ -177,6 +251,9 @@ Results: *to be added.*
 - **Batch metadata in its own schema, created with READ COMMITTED.** Keeps framework tables apart from data and
   avoids deadlocks on the metadata tables when job executions are created concurrently on SQL Server.
 
+- **Four modules, one rule.** `ledger-api` is the contract between the batch and the Spark side and stays small:
+  only what both need. Library modules depend on plain Spring jars, not starters, so logging and
+  auto-configuration are chosen in one place, the app module.
 - **One shared `SparkSession`.** Created once as a Spring bean and stopped on shutdown. Spark accepts jobs from
   several threads at the same time, which is what the parallel step relies on.
 - **Spark web UI disabled.** Nobody watches a batch job while it runs; turning the UI off saves memory and
@@ -189,20 +266,47 @@ Results: *to be added.*
 - **Deterministic generator in Spark SQL.** Every value is a hash of (seed, entry id, salt) instead of a random
   number, so the dataset does not change with the number of partitions. Each journal entry is expanded into
   lines by joining it with a small table of posting rules, so every entry balances by construction.
+- **Verification in SQL Server.** The source checks (balanced entries, exchange rates, known accounts) are SQL
+  queries that run where the data is; only the counts travel to the application. Period and entity filters use
+  bind parameters, never concatenated values.
+- **Own job launcher instead of Spring Boot's default runner.** In Spring Batch 6, when a job defines an
+  incrementer, the parameters given at launch are ignored and only the next instance is started. The job has
+  no incrementer; `LedgerJobRunner` turns the command line arguments into job parameters and adds a unique
+  `run.at`, so every launch is a new instance (writes are idempotent, reruns are safe). It also maps the job
+  status to the process exit code.
+- **Tasklets without a transaction manager.** Spring Batch 6 makes the transaction manager optional for tasklet
+  steps. The job uses that: no database transaction stays open around work that can take minutes.
 - **Row counts from the database.** After a load, rows are counted with `COUNT_BIG(*)` in SQL Server instead of
   `Dataset.count()`, which would compute the whole dataset a second time.
+- **Virtual threads.** The computation threads spend almost all their time waiting for Spark and SQL Server,
+  which is what virtual threads are made for. Since Java 24 (JEP 491) a virtual thread no longer pins its carrier
+  thread inside `synchronized`, which Spark uses in many places. The limit on parallelism is the semaphore, not
+  the number of threads.
+- **Structured concurrency not used yet.** `StructuredTaskScope` expresses "run these, cancel the rest at the
+  first failure" directly, but in Java 25 it is still a preview API. The runner uses stable APIs only; moving to
+  it will be a small change once it is final.
+- **Cancellation by job tag.** Interrupting a thread does not stop the Spark jobs it started: they keep running
+  on Spark's own threads. Each computation tags its jobs (`ledger-<name>`) and `cancel()` calls
+  `cancelJobsWithTag`, so exactly that computation's jobs stop.
+- **Read once, compute four times.** The source tables are read once, cached in Spark memory and materialized
+  before the threads start. The four computations read from memory, and SQL Server serves one read instead of
+  four. The cache is released in a `finally` block, also when a computation fails.
+- **Audit written by the job thread.** Each result goes to `out.job_audit` as soon as its computation finishes,
+  from the completion loop in the job thread, not from the workers. The report step reads the audit back, so
+  the numbers it prints come from the database.
 
 ## Roadmap
 
 - [x] Project skeleton: Maven Wrapper, Spring Boot 4.1, Spark 4.2 dependencies, SQL Server in Docker
 - [x] Source schema
-- [ ] `SparkSession` bean and typed configuration
-- [ ] Deterministic data generator
-- [ ] Job: parameter validation, schema and quality checks
-- [ ] Parallel orchestration step: bounded, fail-fast, serial fallback
-- [ ] FULL mode with both writers
-- [ ] UPDATE mode
-- [ ] Tests: Testcontainers, fault injection
+- [x] `SparkSession` bean and typed configuration
+- [x] Deterministic data generator
+- [x] Job: parameter validation, schema and quality checks
+- [x] Parallel orchestration step: bounded, fail-fast, serial fallback
+- [x] FULL and UPDATE modes with Spark's JDBC writer
+- [ ] Unit tests for the runner and the policy, with fake computations (no Spark)
+- [ ] SQL Server bulk copy writer
+- [ ] Integration tests: Testcontainers, fault injection
 - [ ] Benchmarks
 - [ ] Observability: JSON logs, metrics and traces with OpenTelemetry (one span per computation, to see them overlap)
 - [ ] CI with GitHub Actions

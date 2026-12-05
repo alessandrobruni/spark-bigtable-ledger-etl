@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Spark FAIR scheduler pools, read from the classpath at startup (fairscheduler.xml is the default name).
+  One pool per computation: the pool names must match LedgerComputation.name().
+  With FAIR scheduling the computations running at the same time share the cores,
+  instead of the first job taking all of them (FIFO).
+-->
+<allocations>
+    <pool name="trial-balance">
+        <schedulingMode>FIFO</schedulingMode>
+        <weight>1</weight>
+        <minShare>1</minShare>
+    </pool>
+    <pool name="income-statement">
+        <schedulingMode>FIFO</schedulingMode>
+        <weight>1</weight>
+        <minShare>1</minShare>
+    </pool>
+    <pool name="balance-sheet">
+        <schedulingMode>FIFO</schedulingMode>
+        <weight>1</weight>
+        <minShare>1</minShare>
+    </pool>
+    <pool name="vat-summary">
+        <schedulingMode>FIFO</schedulingMode>
+        <weight>1</weight>
+        <minShare>1</minShare>
+    </pool>
+</allocations>

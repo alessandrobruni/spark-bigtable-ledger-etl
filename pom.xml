@@ -14,8 +14,17 @@
     <groupId>dev.parallelledger</groupId>
     <artifactId>spark-parallel-ledger-etl</artifactId>
     <version>0.1.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
     <name>spark-parallel-ledger-etl</name>
     <description>Spring Batch job that runs independent Spark computations in parallel and bulk-loads SQL Server</description>
+
+    <!-- Dependency direction: app -> batch -> api, app -> etl -> api. Batch and etl never see each other. -->
+    <modules>
+        <module>ledger-api</module>
+        <module>ledger-etl</module>
+        <module>ledger-batch</module>
+        <module>ledger-app</module>
+    </modules>
 
     <properties>
         <java.version>25</java.version>
@@ -52,71 +61,61 @@
         </spark.jvm.args>
     </properties>
 
-    <dependencies>
-        <!-- Spring Batch with a JDBC job repository (metadata stored in SQL Server, schema "batch") -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-batch-jdbc</artifactId>
-            <exclusions>
-                <exclusion>
-                    <groupId>org.springframework.boot</groupId>
-                    <artifactId>spring-boot-starter-logging</artifactId>
-                </exclusion>
-            </exclusions>
-        </dependency>
-
-        <!-- Log4j2 everywhere: Spark is built on Log4j2, so Logback would mean two SLF4J bindings. -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-log4j2</artifactId>
-        </dependency>
-
-        <!-- Compile scope: the bulk-copy writer uses the driver API (SQLServerBulkCopy). -->
-        <dependency>
-            <groupId>com.microsoft.sqlserver</groupId>
-            <artifactId>mssql-jdbc</artifactId>
-        </dependency>
-
-        <dependency>
-            <groupId>org.apache.spark</groupId>
-            <artifactId>spark-sql_${scala.binary.version}</artifactId>
-            <version>${spark.version}</version>
-        </dependency>
-
-        <!-- Test -->
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-test</artifactId>
-            <scope>test</scope>
-            <exclusions>
-                <exclusion>
-                    <groupId>org.springframework.boot</groupId>
-                    <artifactId>spring-boot-starter-logging</artifactId>
-                </exclusion>
-            </exclusions>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.batch</groupId>
-            <artifactId>spring-batch-test</artifactId>
-            <scope>test</scope>
-        </dependency>
-    </dependencies>
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>dev.parallelledger</groupId>
+                <artifactId>ledger-api</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.parallelledger</groupId>
+                <artifactId>ledger-etl</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.parallelledger</groupId>
+                <artifactId>ledger-batch</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.apache.spark</groupId>
+                <artifactId>spark-sql_${scala.binary.version}</artifactId>
+                <version>${spark.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <build>
+        <pluginManagement>
+            <plugins>
+                <plugin>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-maven-plugin</artifactId>
+                    <configuration>
+                        <!-- 8 GB heap for Spark (laptop memory budget, see README); UTF-8 console output for the log markers. -->
+                        <jvmArguments>-Xmx8g -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 ${spark.jvm.args}</jvmArguments>
+                        <!-- Run from the repository root, where the .env file is. -->
+                        <workingDirectory>${maven.multiModuleProjectDirectory}</workingDirectory>
+                    </configuration>
+                </plugin>
+                <plugin>
+                    <groupId>org.apache.maven.plugins</groupId>
+                    <artifactId>maven-surefire-plugin</artifactId>
+                    <configuration>
+                        <argLine>${spark.jvm.args}</argLine>
+                    </configuration>
+                </plugin>
+            </plugins>
+        </pluginManagement>
         <plugins>
+            <!-- Declared here and skipped, so "mvnw spring-boot:run" from the root runs only in ledger-app,
+                 and only ledger-app is repackaged as an executable jar. -->
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>
                 <configuration>
-                    <!-- 8 GB heap for Spark (laptop memory budget, see README); UTF-8 console output for the log markers. -->
-                    <jvmArguments>-Xmx8g -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 ${spark.jvm.args}</jvmArguments>
-                </configuration>
-            </plugin>
-            <plugin>
-                <groupId>org.apache.maven.plugins</groupId>
-                <artifactId>maven-surefire-plugin</artifactId>
-                <configuration>
-                    <argLine>${spark.jvm.args}</argLine>
+                    <skip>true</skip>
                 </configuration>
             </plugin>
         </plugins>

@@ -1,0 +1,2 @@
+# Profile "generate": fills the source tables (schema src), then the application exits.
+# The ETL job does not run: LedgerJobRunner is not active with this profile.
