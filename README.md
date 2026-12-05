@@ -6,10 +6,10 @@ session** and writes the results to SQL Server.
 It is a portfolio project about **explicit Java concurrency around a data pipeline**: bounded parallelism,
 fail-fast cancellation, a serial fallback policy, and benchmarks that anyone can reproduce.
 
-![Pipeline: source data, checks in order, five calculations in parallel on one SparkSession, every write through the write strategy chosen at startup (JDBC batch or bulk copy), report and audit](docs/images/pipeline.svg)
+![Pipeline: source data, checks in order, five calculations in parallel on one SparkSession, every write through the write strategy chosen at startup (batched INSERTs, driver bulk copy or own parallel bulk copy), report and audit](docs/images/pipeline.svg)
 
-> **Status: work in progress.** The job runs end to end; sections marked *(planned)* describe what comes next.
-> See the [Roadmap](#roadmap).
+> **Status: work in progress.** The job runs end to end, with unit tests and a first round of benchmarks.
+> What comes next is in the [Roadmap](#roadmap).
 
 ## At a glance
 
@@ -119,7 +119,7 @@ sequenceDiagram
 
 | Run | Output replaced | How |
 |-----|-----------------|-----|
-| `mode=FULL` | whole tables | `TRUNCATE`, then the write strategy (batched INSERTs or bulk copy) |
+| `mode=FULL` | whole tables | `TRUNCATE`, then the write strategy (batched INSERTs, driver bulk copy or own parallel bulk copy) |
 | `mode=UPDATE period=2025-11` | one month | staging table, then `DELETE` + `INSERT ... SELECT` in **one transaction** |
 | `entity=IT01` (with either mode) | one company | same as UPDATE, filtered by entity |
 
@@ -151,8 +151,10 @@ Prerequisites: **JDK 25** (25.0.3 or later) and **Docker Desktop**. Maven is not
 ```bash
 cp .env.example .env          # Windows cmd: copy .env.example .env   - then change the passwords
 docker compose up -d          # SQL Server + one-shot init: database, schemas, application login
-./mvnw spring-boot:run        # Windows cmd: mvnw.cmd spring-boot:run
+./mvnw verify                 # build and unit tests, no database needed   - Windows cmd: mvnw.cmd verify
 ```
+
+Then generate the source data once and run the job, as below.
 
 ### Generate the source data
 
@@ -160,8 +162,8 @@ docker compose up -d          # SQL Server + one-shot init: database, schemas, a
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=generate        # Windows cmd: mvnw.cmd ...
 ```
 
-The `generate` profile recreates the source tables and fills them with about 1 million journal lines,
-then the application exits. For a larger dataset (about 10 million lines):
+The `generate` profile recreates the source tables and fills them with about 1 million journal lines, written
+with the configured write strategy, then the application exits. For a larger dataset (about 10 million lines):
 
 ```bash
 ./mvnw spring-boot:run -Dspring-boot.run.profiles=generate -Dspring-boot.run.arguments=--ledger.generator.entries=4000000
@@ -221,7 +223,8 @@ Main application settings (`ledger-app/src/main/resources/application.yml`):
 | `ledger.io.read-partitions`               | 6          | parallel JDBC reads of the journal lines        |
 | `ledger.io.write-method`                  | parallel-bulk-copy | how rows are written: `jdbc-batch`, `bulk-copy` or `parallel-bulk-copy` |
 | `ledger.io.write-partitions`              | 4          | max connections per table (`jdbc-batch`, `parallel-bulk-copy`) |
-| `ledger.io.batch-size`                    | 10000      | rows per insert batch                           |
+| `ledger.io.fetch-size`                    | 10000      | rows per round trip when reading                |
+| `ledger.io.batch-size`                    | 10000      | rows per batch when writing                     |
 | `ledger.spark.master`                     | local[6]   | Spark worker threads                            |
 
 ## Project structure
@@ -326,8 +329,8 @@ Medians of the recorded writes; speedups against `jdbc-batch`.
   before every write. The measured time also includes the computation itself, because Spark is lazy and the write is
   the action that runs the query: on the small outputs it is mostly computation, on the detail output (a join on
   cached data) almost all writing.
-- **Bulk copy with four connections fails** with error 4891 (see [Design notes](#design-notes)), so the bulk
-  strategy uses one connection per table.
+- **The driver's bulk copy with four connections fails** with error 4891 (see [Design notes](#design-notes)), so
+  `bulk-copy` uses one connection per table, and `parallel-bulk-copy` gives several connections only to heaps.
 
 ### Lessons from the logs
 
@@ -363,7 +366,6 @@ in a multiple ratio, indexes created before vs after loading, FULL vs UPDATE.
   by the job's verification steps instead.
 - **Batch metadata in its own schema, created with READ COMMITTED.** Keeps framework tables apart from data and
   avoids deadlocks on the metadata tables when job executions are created concurrently on SQL Server.
-
 - **Four modules, one rule.** `ledger-api` is the contract between the batch and the Spark side and stays small:
   only what both need. Library modules depend on plain Spring jars, not starters, so logging and
   auto-configuration are chosen in one place, the app module.
@@ -393,8 +395,9 @@ in a multiple ratio, indexes created before vs after loading, FULL vs UPDATE.
   Server, for the generator and the job outputs alike (Strategy pattern): `JdbcBatchWrite` sends batched INSERTs
   over several connections, `DriverBulkCopyWrite` turns on the driver's bulk copy (`useBulkCopyForBatchInsert`)
   with one connection per table, `ParallelBulkCopyWrite` is an own bulk copy writer (below). `TableWriter`
-  picks the strategy at startup and fails at once if none matches; the third strategy was one new class plus
-  two helpers, and nothing else changed.
+  picks the strategy at startup and fails at once if none matches. The strategies are grouped by mechanism, in
+  the packages `io.write.jdbc` (Spark's JDBC writer) and `io.write.bulkcopy`; the third strategy was one new
+  class plus two helpers, and nothing else changed.
 - **Why bulk copy uses one connection per table.** With four writers on the same table, the driver's bulk copy
   failed with error 4891 ("Insert bulk failed due to a schema change"): a bulk insert cannot be recompiled, and
   parallel loads into a freshly created table with indexes change its statistics. One writer is still about 5
@@ -445,17 +448,17 @@ in a multiple ratio, indexes created before vs after loading, FULL vs UPDATE.
 - [x] Deterministic data generator
 - [x] Job: parameter validation, schema and quality checks
 - [x] Parallel orchestration step: bounded, fail-fast, serial fallback
-- [x] FULL and UPDATE modes with Spark's JDBC writer
+- [x] FULL and UPDATE modes
 - [x] Unit tests for the runner and the policy, with fake computations (no Spark)
 - [x] Write strategies chosen in `application.yml`: batched INSERTs or the driver's bulk copy
 - [x] Third write strategy, own SQL Server bulk copy writer: table lock, parallel loads on heap tables
-- [ ] Generator: source tables loaded as heaps, primary keys and indexes built afterwards
-- [ ] Integration tests: Testcontainers, fault injection
 - [x] Detail-level output (1 million rows), to compare the write methods on real volume
-- [x] Benchmarks, first round: serial vs parallel, batched INSERTs vs bulk copy
-- [ ] Benchmarks: five runs per mode, 10 million lines, fewer cores
-- [ ] Observability: JSON logs, metrics and traces with OpenTelemetry (one span per computation, to see them overlap)
+- [x] Benchmarks, first round: serial vs parallel with the three write strategies, one run per mode
 - [ ] CI with GitHub Actions
+- [ ] Integration tests: Testcontainers, fault injection
+- [ ] Generator: source tables loaded as heaps, primary keys and indexes built afterwards
+- [ ] Benchmarks: five runs per mode, 10 million lines, fewer cores, faster reading of the sources
+- [ ] Observability: JSON logs, metrics and traces with OpenTelemetry (one span per computation, to see them overlap)
 
 ## License
 
