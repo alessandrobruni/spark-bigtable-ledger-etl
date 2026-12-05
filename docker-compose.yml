@@ -2,7 +2,8 @@ name: parallel-ledger-etl
 
 services:
   sqlserver:
-    image: mcr.microsoft.com/mssql/server:${SQLSERVER_IMAGE_TAG:-2022-latest}
+    # Fixed tag: everyone gets the same SQL Server build, and benchmarks do not change when "latest" moves.
+    image: mcr.microsoft.com/mssql/server:${SQLSERVER_IMAGE_TAG:-2022-CU27-GDR2-ubuntu-22.04}
     container_name: ledger-sqlserver
     environment:
       ACCEPT_EULA: "Y"
@@ -24,7 +25,7 @@ services:
 
   # One-shot container: creates database, schemas and application login, then exits.
   sqlserver-init:
-    image: mcr.microsoft.com/mssql/server:${SQLSERVER_IMAGE_TAG:-2022-latest}
+    image: mcr.microsoft.com/mssql/server:${SQLSERVER_IMAGE_TAG:-2022-CU27-GDR2-ubuntu-22.04}
     depends_on:
       sqlserver:
         condition: service_healthy
