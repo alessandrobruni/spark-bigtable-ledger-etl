@@ -73,6 +73,9 @@ flowchart LR
   the others.
 - **Stateless components.** Computations are singletons without mutable fields: everything a run needs comes in
   as a parameter, and results go back through the `Future`, never through shared fields.
+- **Tested without Spark.** `ParallelComputationRunnerTest` checks the order, the limit, fail-fast and the serial
+  plan with fake computations. Latches drive every step, so the tests take milliseconds and never depend on
+  timing.
 
 What happens when a computation fails:
 
@@ -313,7 +316,7 @@ Results: *to be added.*
 - [x] Job: parameter validation, schema and quality checks
 - [x] Parallel orchestration step: bounded, fail-fast, serial fallback
 - [x] FULL and UPDATE modes with Spark's JDBC writer
-- [ ] Unit tests for the runner and the policy, with fake computations (no Spark)
+- [x] Unit tests for the runner and the policy, with fake computations (no Spark)
 - [ ] SQL Server bulk copy writer
 - [ ] Integration tests: Testcontainers, fault injection
 - [ ] Benchmarks
