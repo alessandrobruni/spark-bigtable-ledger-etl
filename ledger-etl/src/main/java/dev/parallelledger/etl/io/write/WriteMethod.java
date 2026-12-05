@@ -7,5 +7,8 @@ public enum WriteMethod {
     JDBC_BATCH,
 
     /** Same writer, but the SQL Server driver sends each batch with its bulk copy protocol. */
-    BULK_COPY
+    BULK_COPY,
+
+    /** Own writer with the driver's SQLServerBulkCopy API: table lock, several connections on a heap. */
+    PARALLEL_BULK_COPY
 }

@@ -68,8 +68,11 @@ ledger:
     #   jdbc-batch  Spark JDBC writer, batched INSERTs, write-partitions connections per table
     #   bulk-copy   same writer, the driver sends each batch as a bulk load; one connection per table
     #               (in a first test about 5 times faster: 1 million lines in 47 s instead of 258 s)
-    write-method: bulk-copy
-    write-partitions: 4      # parallel connections per table (jdbc-batch only)
+    #   parallel-bulk-copy  own writer with the driver's SQLServerBulkCopy API and a table lock:
+    #               write-partitions connections on a heap, one on a table with indexes
+    #               (1 million rows in 19 s, against 49 s with bulk-copy and 251 s with jdbc-batch)
+    write-method: parallel-bulk-copy
+    write-partitions: 4      # parallel connections per table (jdbc-batch and parallel-bulk-copy)
     batch-size: 10000        # rows per batch when writing
 
   orchestration:

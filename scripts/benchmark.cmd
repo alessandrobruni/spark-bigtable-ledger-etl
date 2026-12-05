@@ -1,6 +1,6 @@
 @echo off
-rem Benchmark: the FULL job in four modes, alternating, N runs per mode (default 5):
-rem parallel or serial computations, each with the jdbc-batch and the bulk-copy write method.
+rem Benchmark: the FULL job in six modes, alternating, N runs per mode (default 5):
+rem parallel or serial computations, each with the jdbc-batch, bulk-copy and parallel-bulk-copy methods.
 rem Alternating means a laptop that gets warmer slows both modes, not just the second one.
 rem Timings are read from the database afterwards (job repository and out.job_audit), not from the console.
 rem Usage, from the repository root:
@@ -31,6 +31,8 @@ for /L %%I in (1,1,%RUNS%) do (
     call :run serial-jdbc true jdbc-batch %%I || goto :failed
     call :run parallel-bulk false bulk-copy %%I || goto :failed
     call :run serial-bulk true bulk-copy %%I || goto :failed
+    call :run parallel-pbulk false parallel-bulk-copy %%I || goto :failed
+    call :run serial-pbulk true parallel-bulk-copy %%I || goto :failed
 )
 echo.
 echo Report (the first run of each mode is a warm-up, left out of the summary):

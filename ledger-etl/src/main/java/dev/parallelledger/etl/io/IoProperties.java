@@ -10,9 +10,9 @@ import dev.parallelledger.etl.io.write.WriteMethod;
  *
  * @param readPartitions  parallel JDBC connections used to read the journal lines
  * @param fetchSize       rows fetched per round trip when reading
- * @param writePartitions parallel JDBC connections that write one table (with the jdbc-batch method)
- * @param batchSize       rows per JDBC batch insert
- * @param writeMethod     how rows are written: jdbc-batch or bulk-copy (see {@link WriteMethod})
+ * @param writePartitions parallel connections that write one table (jdbc-batch and parallel-bulk-copy)
+ * @param batchSize       rows per batch when writing
+ * @param writeMethod     how rows are written: jdbc-batch, bulk-copy or parallel-bulk-copy (see {@link WriteMethod})
  */
 @ConfigurationProperties("ledger.io")
 public record IoProperties(

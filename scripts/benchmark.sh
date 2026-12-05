@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Benchmark: the FULL job in four modes, alternating, N runs per mode (default 5):
-# parallel or serial computations, each with the jdbc-batch and the bulk-copy write method.
+# Benchmark: the FULL job in six modes, alternating, N runs per mode (default 5):
+# parallel or serial computations, each with the jdbc-batch, bulk-copy and parallel-bulk-copy methods.
 # Same steps as benchmark.cmd, for Linux, macOS and Git Bash.
 # Usage, from the repository root:
 #   bash scripts/benchmark.sh [runs]              run the benchmark, then print the report
@@ -41,6 +41,8 @@ for i in $(seq 1 "$RUNS"); do
     run serial-jdbc true jdbc-batch "$i"
     run parallel-bulk false bulk-copy "$i"
     run serial-bulk true bulk-copy "$i"
+    run parallel-pbulk false parallel-bulk-copy "$i"
+    run serial-pbulk true parallel-bulk-copy "$i"
 done
 
 echo
