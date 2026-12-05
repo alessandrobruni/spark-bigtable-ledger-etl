@@ -16,20 +16,26 @@ fail-fast cancellation, a serial fallback policy, and benchmarks that anyone can
 FULL run on one laptop: 1.06 million journal lines, five computations, the million-row detail output included
 (5 December 2026, one run per mode on a warm database; details in [Benchmarks](#benchmarks)).
 
-| Mode                                       | Whole job  | vs serial with batched INSERTs |
-|--------------------------------------------|------------|--------------------------------|
-| Serial, batched INSERTs (`jdbc-batch`)     | 276 s      | 1.0x                           |
-| Parallel (max 3), batched INSERTs          | 278 s      | 1.0x                           |
-| Serial, driver bulk copy (`bulk-copy`)     | 75 s       | 3.7x                           |
-| **Parallel (max 3), driver bulk copy**     | **68 s**   | **4.0x**                       |
+<sub><i>warm database -> SQL Server already had the tables in memory, so no run paid for reading them from disk.</i></sub>
 
-- **The bulk copy is the big lever.** The million-row detail output dominates the job, and the bulk protocol
-  writes it about five times faster than batched INSERTs.
+| Mode                                        | Strategy             | Whole job  | vs serial with batched INSERTs |
+|---------------------------------------------|----------------------|------------|--------------------------------|
+| Batched INSERTs, serial                     | `jdbc-batch`         | 276 s      | 1.0x                           |
+| Batched INSERTs, parallel (max 3)           | `jdbc-batch`         | 278 s      | 1.0x                           |
+| Driver bulk copy, serial                    | `bulk-copy`          | 75 s       | 3.7x                           |
+| Driver bulk copy, parallel (max 3)          | `bulk-copy`          | 68 s       | 4.0x                           |
+| Own parallel bulk copy, serial              | `parallel-bulk-copy` | 35 s       | 7.8x                           |
+| **Own parallel bulk copy, parallel (max 3)** | `parallel-bulk-copy` | **32 s**   | **8.6x**                       |
+
+- **The write is the big lever.** The million-row detail output dominates the job. The bulk protocol writes it
+  five times faster than batched INSERTs; the own bulk copy writer, with four connections loading a heap under a
+  table lock, three to four times faster again (about 50 s down to 13-18 s).
 - **Parallelism pays only when there is something to overlap.** With batched INSERTs one 250-second write is
   about 90% of the job: running the four small computations next to it gains nothing. With bulk copy the same
-  overlap saves 9%.
-- **Together: from 4 min 36 s to 1 min 8 s.** The write method is chosen in `application.yml` (Strategy
-  pattern), the parallelism in `ledger.orchestration`, without changing code.
+  overlap saves about 9%.
+- **Together: from 4 min 36 s to 32 s.** The write method is chosen in `application.yml` (Strategy pattern), the
+  parallelism in `ledger.orchestration`, without changing code. Reading the sources (13 s) is now 40% of the
+  fastest job: the next thing to optimize.
 
 ## What it does
 
@@ -56,7 +62,7 @@ and when running them one after another is actually faster.
 
 - One `SparkSession` (local mode) shared by all computations.
 - Sources are read once from SQL Server with a partitioned JDBC read and cached in Spark memory.
-- Each computation is a Spark SQL query; results go through one of two write strategies, chosen in
+- Each computation is a Spark SQL query; results go through one of three write strategies, chosen in
   `application.yml` (see [Load modes](#load-modes)).
 - Spring Batch metadata lives in SQL Server, in its own schema (`batch`).
 
@@ -122,9 +128,10 @@ sequenceDiagram
 - **Slices are replaced atomically.** Spark writes the new rows to a staging table in parallel; then one
   transaction deletes the old slice and copies the new one in. Until the commit, readers see the old data, and a
   failure leaves the table as it was.
-- **Writers.** Two write strategies, chosen with `ledger.io.write-method`: batched INSERTs over several
-  connections (`jdbc-batch`) or the driver's bulk copy over one connection (`bulk-copy`). An own bulk copy writer
-  (heap tables, table lock, parallel loads) is planned as a third strategy.
+- **Writers.** Three write strategies, chosen with `ledger.io.write-method`: batched INSERTs over several
+  connections (`jdbc-batch`), the driver's bulk copy over one connection (`bulk-copy`), and an own writer with
+  the driver's `SQLServerBulkCopy` API, a table lock and several connections on a heap (`parallel-bulk-copy`,
+  the default).
 
 ## Tech stack
 
@@ -212,8 +219,8 @@ Main application settings (`ledger-app/src/main/resources/application.yml`):
 | `ledger.orchestration.serial-below-heap-mb` | 2048     | below this JVM heap, run one at a time          |
 | `ledger.orchestration.force-serial`       | false      | always one at a time (benchmarks)               |
 | `ledger.io.read-partitions`               | 6          | parallel JDBC reads of the journal lines        |
-| `ledger.io.write-method`                  | bulk-copy  | how rows are written: `jdbc-batch` or `bulk-copy` |
-| `ledger.io.write-partitions`              | 4          | max JDBC connections per table (`jdbc-batch` only) |
+| `ledger.io.write-method`                  | parallel-bulk-copy | how rows are written: `jdbc-batch`, `bulk-copy` or `parallel-bulk-copy` |
+| `ledger.io.write-partitions`              | 4          | max connections per table (`jdbc-batch`, `parallel-bulk-copy`) |
 | `ledger.io.batch-size`                    | 10000      | rows per insert batch                           |
 | `ledger.spark.master`                     | local[6]   | Spark worker threads                            |
 
@@ -256,12 +263,12 @@ ledger-app ──► ledger-batch ──► ledger-api
 **Run it**
 
 ```bash
-scripts\benchmark.cmd [runs]       # Windows cmd: four modes alternating, 5 runs per mode by default
+scripts\benchmark.cmd [runs]       # Windows cmd: six modes alternating, 5 runs per mode by default
 bash scripts/benchmark.sh [runs]   # Linux, macOS, Git Bash
 ```
 
-The script runs the FULL job in four modes: parallel or serial (`--ledger.orchestration.force-serial`), each
-with `--ledger.io.write-method=jdbc-batch` and `bulk-copy`. It tags each run with job parameters (`bench`,
+The script runs the FULL job in six modes: parallel or serial (`--ledger.orchestration.force-serial`), each
+with `--ledger.io.write-method=jdbc-batch`, `bulk-copy` and `parallel-bulk-copy`. It tags each run with job parameters (`bench`,
 `bench.session`), then prints a report from `scripts/benchmark-report.sql`: `calc_s` is the wall time of the
 computations, `step_s` adds reading and caching the sources, `job_s` is the whole job. Run logs go to
 `target/benchmark/`.
@@ -269,41 +276,54 @@ computations, `step_s` adds reading and caching the sources, `job_s` is the whol
 **Hardware:** Dell XPS 15 7590, Intel i7-9750H (6 cores, 12 threads), 32 GB RAM, SSD, Windows 11, on AC power.
 Spark and SQL Server share the same machine; the SQL Server container is limited to 4 CPUs and 6 GB.
 
-**Results: four modes** (5 December 2026, FULL mode, 1.06 million journal lines, five computations, `local[6]`;
-one run per mode on a warm database, session `20261205-212119`)
+**Results: six modes** (5 December 2026, FULL mode, 1.06 million journal lines, five computations, `local[6]`;
+one run per mode on a warm database, session `20261205-212119`; the two `parallel-bulk-copy` runs were added an
+hour later, on the same database)
+
+<sub><i>warm database -> SQL Server already had the tables in memory, so no run paid for reading them from disk.</i></sub>
 
 | Mode                    | Journal lines EUR (1M rows) | Other four computations    | Step incl. reading the sources | Whole job |
 |-------------------------|-----------------------------|----------------------------|--------------------------------|-----------|
-| Serial, `jdbc-batch`    | 250.9 s                     | 9.7 s, one after another   | 275.1 s                        | 276.2 s   |
-| Parallel, `jdbc-batch`  | 263.9 s                     | 4.5-7.6 s each, alongside  | 277.3 s                        | 278.4 s   |
-| Serial, `bulk-copy`     | 49.5 s                      | 10.4 s, one after another  | 74.2 s                         | 75.3 s    |
-| Parallel, `bulk-copy`   | 53.1 s                      | 2.2-6.7 s each, alongside  | 67.3 s                         | 68.4 s    |
+| `jdbc-batch`, serial    | 250.9 s                     | 9.7 s, one after another   | 275.1 s                        | 276.2 s   |
+| `jdbc-batch`, parallel  | 263.9 s                     | 4.5-7.6 s each, alongside  | 277.3 s                        | 278.4 s   |
+| `bulk-copy`, serial     | 49.5 s                      | 10.4 s, one after another  | 74.2 s                         | 75.3 s    |
+| `bulk-copy`, parallel   | 53.1 s                      | 2.2-6.7 s each, alongside  | 67.3 s                         | 68.4 s    |
+| `parallel-bulk-copy`, serial   | 13.3 s (4 connections) | 8.1 s, one after another   | 34.2 s                    | 35.3 s    |
+| `parallel-bulk-copy`, parallel | 17.9 s (4 connections) | 3.8-10.1 s each, alongside | 31.0 s                    | 32.2 s    |
 
 What the numbers say:
 
 - **Bulk copy cuts the job by three quarters** (276 s to 75 s in series, 278 s to 68 s in parallel), because
-  the detail write is most of the job.
+  the detail write is most of the job. **The own parallel bulk copy halves it again** (35 s and 32 s): the
+  detail write drops to 13 s in series, where it has the cores and SQL Server to itself, and to 18 s in
+  parallel, where it shares them with the small computations.
 - **With batched INSERTs, parallel gains nothing.** The part that can overlap, the four small computations, is
   about 4% of the job (Amdahl's law), and the big write gets slower when it shares the cores and SQL Server with
   them (251 s to 264 s).
-- **With bulk copy, parallel saves 9%** (75.3 s to 68.4 s): the small computations are now a sixth of the
-  computation time, and running them next to the write hides them.
-- **Reading and caching the sources (13-14 s) is now a fifth of the fastest job**: the next thing to optimize.
+- **With bulk copy, parallel saves about 9%** (75.3 s to 68.4 s, 35.3 s to 32.2 s): the small computations
+  are a bigger share of the computation time, and running them next to the write hides them.
+- **Reading and caching the sources (13 s) is now 40% of the fastest job**: the next thing to optimize.
 - These are single runs: differences of a few seconds are within noise, the 4x is not. Five runs per mode come
   next.
 
 **Write methods, table by table** (`SELECT * FROM out.write_comparison`, FULL writes)
 
-| Table                         | Rows      | `jdbc-batch`, 4 connections | `bulk-copy`, 1 connection | Bulk speedup |
-|-------------------------------|-----------|-----------------------------|---------------------------|--------------|
-| `src.journal_line` (generator) | 1,059,669 | 248 s · 4,272 rows/s        | 47.4 s · 22,333 rows/s    | **5.2x**     |
-| `out.journal_line_eur` (job)   | 1,059,669 | 247.9 s · 4,275 rows/s      | 48.2 s · 22,002 rows/s    | **5.1x**     |
-| Small tables (8 to 3,650 rows) | -         | 0.3 to 7.9 s                | 0.4 to 9.0 s              | 0.8x to 1.7x |
+| Table                          | Rows      | `jdbc-batch`, 4 connections | `bulk-copy`, 1 connection | `parallel-bulk-copy`, 4 connections |
+|--------------------------------|-----------|-----------------------------|---------------------------|-------------------------------------|
+| `out.journal_line_eur` (job)   | 1,059,669 | 250.8 s · 4,225 rows/s      | 49.4 s · 21,451 rows/s (5.1x) | **19.0 s · 55,772 rows/s (13.2x)** |
+| `src.journal_line` (generator) | 1,059,669 | 248 s · 4,272 rows/s        | 47.4 s · 22,333 rows/s (5.2x) | - (table with indexes: one connection) |
+| Small tables (8 to 3,650 rows) | -         | 0.3 to 7.2 s                | 0.4 to 6.2 s              | 1.1 to 9.7 s                        |
+
+Medians of the recorded writes; speedups against `jdbc-batch`.
 
 - **On a million rows the protocol matters more than the number of connections.** One bulk copy connection is
   five times faster than four connections sending batched INSERTs, with the same result on two different tables.
+- **Then the connections matter, if the table allows them.** With the own bulk copy writer, four connections
+  load the heap at the same time under a table lock: 2.6 times faster than the driver's bulk copy and 13 times
+  faster than batched INSERTs. The extra code (three small classes) pays for itself on large tables.
 - **On small tables there is no real difference.** Fixed costs dominate (connection, table metadata, starting a
-  Spark job). The measured time also includes the computation itself, because Spark is lazy and the write is
+  Spark job); the own writer even pays a little more, because it opens new connections and checks the indexes
+  before every write. The measured time also includes the computation itself, because Spark is lazy and the write is
   the action that runs the query: on the small outputs it is mostly computation, on the detail output (a join on
   cached data) almost all writing.
 - **Bulk copy with four connections fails** with error 4891 (see [Design notes](#design-notes)), so the bulk
@@ -369,16 +389,26 @@ in a multiple ratio, indexes created before vs after loading, FULL vs UPDATE.
   status to the process exit code.
 - **Tasklets without a transaction manager.** Spring Batch 6 makes the transaction manager optional for tasklet
   steps. The job uses that: no database transaction stays open around work that can take minutes.
-- **Two write strategies, chosen in `application.yml`.** `ledger.io.write-method` picks how rows reach SQL
+- **Three write strategies, chosen in `application.yml`.** `ledger.io.write-method` picks how rows reach SQL
   Server, for the generator and the job outputs alike (Strategy pattern): `JdbcBatchWrite` sends batched INSERTs
   over several connections, `DriverBulkCopyWrite` turns on the driver's bulk copy (`useBulkCopyForBatchInsert`)
-  with one connection per table. `TableWriter` picks the strategy at startup and fails at once if none matches;
-  a new way of writing is one new class.
+  with one connection per table, `ParallelBulkCopyWrite` is an own bulk copy writer (below). `TableWriter`
+  picks the strategy at startup and fails at once if none matches; the third strategy was one new class plus
+  two helpers, and nothing else changed.
 - **Why bulk copy uses one connection per table.** With four writers on the same table, the driver's bulk copy
   failed with error 4891 ("Insert bulk failed due to a schema change"): a bulk insert cannot be recompiled, and
   parallel loads into a freshly created table with indexes change its statistics. One writer is still about 5
   times faster than four batched-INSERT writers. Parallel bulk loads need heap tables without indexes and a table
-  lock, with the indexes built afterwards: that is the planned bulk copy writer, a third strategy.
+  lock, with the indexes built afterwards: that is what the third strategy does.
+- **Own bulk copy writer (`parallel-bulk-copy`).** Each Spark partition (`foreachPartition`) opens its own
+  connection and transaction and writes with the driver's `SQLServerBulkCopy` API: table lock (`TABLOCK`),
+  batches of `batch-size` rows, NULLs kept, columns mapped by name. On a heap the bulk update locks of different
+  connections are compatible, so the partitions load at the same time, and with the simple recovery model the
+  load is minimally logged. Before writing, the strategy checks `sys.indexes`: a table with indexes (the source
+  tables) gets one connection, the rule learned from error 4891. `RowBulkData` adapts Spark rows to the
+  driver's bulk source (types from the Spark schema), and Spark accumulators count the connections actually
+  used, which the log reports. The connection settings travel with the Spark task: fine in local mode, a secret
+  store on the executors in a cluster.
 - **Row counts from the database.** After a load, rows are counted with `COUNT_BIG(*)` in SQL Server instead of
   `Dataset.count()`, which would compute the whole dataset a second time.
 - **Virtual threads.** The computation threads spend almost all their time waiting for Spark and SQL Server,
@@ -418,7 +448,8 @@ in a multiple ratio, indexes created before vs after loading, FULL vs UPDATE.
 - [x] FULL and UPDATE modes with Spark's JDBC writer
 - [x] Unit tests for the runner and the policy, with fake computations (no Spark)
 - [x] Write strategies chosen in `application.yml`: batched INSERTs or the driver's bulk copy
-- [ ] Third write strategy, own SQL Server bulk copy writer: heap tables, table lock, parallel loads, indexes built afterwards
+- [x] Third write strategy, own SQL Server bulk copy writer: table lock, parallel loads on heap tables
+- [ ] Generator: source tables loaded as heaps, primary keys and indexes built afterwards
 - [ ] Integration tests: Testcontainers, fault injection
 - [x] Detail-level output (1 million rows), to compare the write methods on real volume
 - [x] Benchmarks, first round: serial vs parallel, batched INSERTs vs bulk copy
