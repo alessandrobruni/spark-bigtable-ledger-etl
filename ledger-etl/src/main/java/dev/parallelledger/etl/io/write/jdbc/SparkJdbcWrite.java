@@ -1,10 +1,11 @@
-package dev.parallelledger.etl.io.write;
+package dev.parallelledger.etl.io.write.jdbc;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.SaveMode;
 
 import dev.parallelledger.etl.io.IoProperties;
+import dev.parallelledger.etl.io.write.WriteStrategy;
 
 /**
  * Common part of the strategies built on Spark's JDBC writer.

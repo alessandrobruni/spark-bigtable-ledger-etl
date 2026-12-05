@@ -1,9 +1,10 @@
-package dev.parallelledger.etl.io.write;
+package dev.parallelledger.etl.io.write.jdbc;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import dev.parallelledger.etl.io.IoProperties;
+import dev.parallelledger.etl.io.write.WriteMethod;
 
 /**
  * The SQL Server driver turns each batch of INSERTs into one bulk load (driver option useBulkCopyForBatchInsert).

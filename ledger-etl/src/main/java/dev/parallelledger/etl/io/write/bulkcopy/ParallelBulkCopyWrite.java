@@ -1,4 +1,4 @@
-package dev.parallelledger.etl.io.write;
+package dev.parallelledger.etl.io.write.bulkcopy;
 
 import org.apache.spark.SparkContext;
 import org.apache.spark.sql.Dataset;
@@ -11,6 +11,8 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import dev.parallelledger.etl.io.IoProperties;
+import dev.parallelledger.etl.io.write.WriteMethod;
+import dev.parallelledger.etl.io.write.WriteStrategy;
 
 /**
  * Own bulk copy writer. Each Spark partition writes on its own connection with the driver's
@@ -19,7 +21,7 @@ import dev.parallelledger.etl.io.IoProperties;
  * On a heap (a table without indexes) the bulk update locks of different connections are compatible, so up to
  * ledger.io.write-partitions loads run at the same time; with the simple recovery model they are also minimally
  * logged. A table with indexes gets one connection: parallel bulk loads into an indexed table failed with error
- * 4891 (see {@link DriverBulkCopyWrite}).
+ * 4891 (see DriverBulkCopyWrite).
  */
 @Component
 public class ParallelBulkCopyWrite implements WriteStrategy {

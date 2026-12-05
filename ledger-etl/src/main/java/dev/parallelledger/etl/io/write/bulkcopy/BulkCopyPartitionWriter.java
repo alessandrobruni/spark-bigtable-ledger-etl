@@ -1,4 +1,4 @@
-package dev.parallelledger.etl.io.write;
+package dev.parallelledger.etl.io.write.bulkcopy;
 
 import java.sql.Connection;
 import java.sql.DriverManager;

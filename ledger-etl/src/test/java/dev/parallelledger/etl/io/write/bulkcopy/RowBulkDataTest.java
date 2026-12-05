@@ -1,4 +1,4 @@
-package dev.parallelledger.etl.io.write;
+package dev.parallelledger.etl.io.write.bulkcopy;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

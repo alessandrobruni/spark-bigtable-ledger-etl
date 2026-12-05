@@ -1,9 +1,10 @@
-package dev.parallelledger.etl.io.write;
+package dev.parallelledger.etl.io.write.jdbc;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import dev.parallelledger.etl.io.IoProperties;
+import dev.parallelledger.etl.io.write.WriteMethod;
 
 /** Batched INSERT statements, with ledger.io.write-partitions connections per table. */
 @Component
