@@ -1,0 +1,65 @@
+spring:
+  application:
+    name: spark-parallel-ledger-etl
+
+  # Read the same .env used by docker compose, so passwords live in one place.
+  config:
+    import: optional:file:.env[.properties]
+
+  main:
+    web-application-type: none
+
+  datasource:
+    url: jdbc:sqlserver://localhost:1433;databaseName=ledger;encrypt=true;trustServerCertificate=true
+    username: ledger_app
+    password: ${APP_DB_PASSWORD}
+
+  batch:
+    jdbc:
+      initialize-schema: always
+      # Avoids deadlocks on the metadata tables when job executions are created concurrently on SQL Server.
+      isolation-level-for-create: read-committed
+
+logging:
+  pattern:
+    # Short console line: time, level, thread (needed to follow parallel work), logger, message.
+    # Events logged with the MILESTONE marker start with a blue diamond.
+    console: '%clr{%d{HH:mm:ss.SSS}}{faint} %clr{%5p} %clr{[%-20.20t]}{faint} %clr{%-36.36c{1.}}{cyan} %clr{:}{faint} %equals{%markerSimpleName}{MILESTONE}{🔷 }%m%n%wEx'
+
+ledger:
+  spark:
+    # local[N]: Spark runs inside this JVM with N worker threads (the laptop has 6 cores, 12 threads).
+    master: local[6]
+    ui-enabled: false
+    # Any Spark setting. Square brackets keep the dots in the keys, otherwise Spring would split them.
+    conf:
+      # Dates and timestamps are not shifted by the laptop's time zone or daylight saving time.
+      "[spark.sql.session.timeZone]": UTC
+      # Spark talks only to itself: no need to resolve the machine name or use other network cards (VPN, Docker).
+      "[spark.driver.host]": localhost
+      "[spark.driver.bindAddress]": 127.0.0.1
+      # Starting number of partitions after a shuffle; AQE merges the small ones at runtime.
+      "[spark.sql.shuffle.partitions]": 48
+
+      # Adaptive Query Execution (AQE) re-plans each query at runtime, using the real size of the data.
+      # Already on by default in Spark 4.2, and not repeated here: adaptive.enabled, coalescePartitions.enabled,
+      # skewJoin.enabled, skewJoin.skewedPartitionFactor=5, skewJoin.skewedPartitionThresholdInBytes=256MB.
+      # Target size of a partition after merging (default 64MB): fewer, larger tasks.
+      "[spark.sql.adaptive.advisoryPartitionSizeInBytes]": 128MB
+      # Never merge below this size (default 1MB).
+      "[spark.sql.adaptive.coalescePartitions.minPartitionSize]": 32MB
+      # With the default (true) Spark favours parallelism: the advisory size is only an upper limit and,
+      # for small shuffles, partitions shrink towards the minimum size. With false the advisory size is the target.
+      # Four computations share the same cores, so larger partitions and fewer tasks are the better trade-off.
+      "[spark.sql.adaptive.coalescePartitions.parallelismFirst]": false
+      # Tables below this size are copied to every task instead of being shuffled for a join (default 10MB).
+      # Entities, accounts and FX rates are tiny; 64MB leaves room without risking the driver's memory.
+      "[spark.sql.autoBroadcastJoinThreshold]": 64MB
+
+  generator:
+    entries: 400000        # about 1 million journal lines
+    seed: 42
+    start-date: 2025-01-01
+    months: 24
+    write-partitions: 4
+    batch-size: 10000

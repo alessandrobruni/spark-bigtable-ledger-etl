@@ -1,0 +1,5 @@
+# Profile "generate": fills the source tables (schema src), then the application exits.
+spring:
+  batch:
+    job:
+      enabled: false

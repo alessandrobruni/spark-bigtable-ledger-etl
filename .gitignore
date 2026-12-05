@@ -1,0 +1,20 @@
+# Build
+target/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+/out/
+
+# Local secrets (copy .env.example to .env)
+.env
+
+# Spark local artifacts
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Misc
+*.log
+.DS_Store
