@@ -10,21 +10,22 @@ import javax.sql.DataSource;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
-import org.apache.spark.sql.SaveMode;
 import org.apache.spark.sql.SparkSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.stereotype.Service;
 
+import dev.parallelledger.etl.io.write.TableWriter;
+
 import static dev.parallelledger.api.logging.LogMarkers.MILESTONE;
 
 /**
  * Fills the source tables (schema src) with synthetic data.
- * The data is defined in Spark SQL files under resources/generator and loaded with Spark's JDBC writer.
+ * The data is defined in Spark SQL files under resources/generator and loaded through the {@link TableWriter},
+ * with the write method chosen in application.yml.
  */
 @Service
 public class SourceDataGenerator {
@@ -35,24 +36,18 @@ public class SourceDataGenerator {
     private final DataSource dataSource;
     private final JdbcTemplate jdbc;
     private final GeneratorProperties properties;
-    private final String url;
-    private final String username;
-    private final String password;
+    private final TableWriter tableWriter;
 
     public SourceDataGenerator(SparkSession spark,
                                DataSource dataSource,
                                JdbcTemplate jdbc,
                                GeneratorProperties properties,
-                               @Value("${spring.datasource.url}") String url,
-                               @Value("${spring.datasource.username}") String username,
-                               @Value("${spring.datasource.password}") String password) {
+                               TableWriter tableWriter) {
         this.spark = spark;
         this.dataSource = dataSource;
         this.jdbc = jdbc;
         this.properties = properties;
-        this.url = url;
-        this.username = username;
-        this.password = password;
+        this.tableWriter = tableWriter;
     }
 
     public void generate() {
@@ -85,25 +80,15 @@ public class SourceDataGenerator {
         new ResourceDatabasePopulator(new ClassPathResource("db/source-schema.sql")).execute(dataSource);
     }
 
-    /** Appends a dataset to an existing table with Spark's standard JDBC writer. */
+    /** Appends a dataset to an existing table and logs the speed, with the write method in use. */
     private void load(Dataset<Row> data, String table) {
         long start = System.nanoTime();
-        data.write()
-                .format("jdbc")
-                .option("url", url)
-                .option("user", username)
-                .option("password", password)
-                .option("dbtable", table)
-                .option("batchsize", properties.batchSize())
-                // Each partition writes on its own connection: this caps the parallel connections.
-                .option("numPartitions", properties.writePartitions())
-                .mode(SaveMode.Append)
-                .save();
+        tableWriter.append(data, table);
         // Count on the database, not with data.count(): Spark would compute the dataset a second time.
         long rows = jdbc.queryForObject("SELECT COUNT_BIG(*) FROM " + table, Long.class);
         double seconds = (System.nanoTime() - start) / 1e9;
-        log.info(MILESTONE, "Loaded {}: {} rows in {} s ({} rows/s)",
-                table, rows, String.format("%.1f", seconds), Math.round(rows / seconds));
+        log.info(MILESTONE, "Loaded {}: {} rows in {} s ({} rows/s, {})",
+                table, rows, String.format("%.1f", seconds), Math.round(rows / seconds), tableWriter.method());
     }
 
     private static String readSql(String file) {

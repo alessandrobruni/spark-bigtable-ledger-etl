@@ -64,8 +64,13 @@ ledger:
   io:
     read-partitions: 6       # parallel JDBC reads of the journal lines, one per Spark core
     fetch-size: 10000        # rows per round trip when reading
-    write-partitions: 4      # parallel JDBC connections per output table
-    batch-size: 10000        # rows per INSERT batch when writing
+    # How rows are written, for the generator and the job outputs:
+    #   jdbc-batch  Spark JDBC writer, batched INSERTs, write-partitions connections per table
+    #   bulk-copy   same writer, the driver sends each batch as a bulk load; one connection per table
+    #               (in a first test about 5 times faster: 1 million lines in 47 s instead of 258 s)
+    write-method: bulk-copy
+    write-partitions: 4      # parallel connections per table (jdbc-batch only)
+    batch-size: 10000        # rows per batch when writing
 
   orchestration:
     max-concurrent: 3        # computations running (and writing to SQL Server) at the same time
@@ -77,5 +82,4 @@ ledger:
     seed: 42
     start-date: 2025-01-01
     months: 24
-    write-partitions: 4
-    batch-size: 10000
+    # How the rows are written: see ledger.io above.

@@ -11,15 +11,15 @@ import javax.sql.DataSource;
 
 import org.apache.spark.sql.Dataset;
 import org.apache.spark.sql.Row;
-import org.apache.spark.sql.SaveMode;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 
 import dev.parallelledger.api.RunScope;
+import dev.parallelledger.etl.io.write.TableWriter;
 
 /**
- * Writes computation results to SQL Server with Spark's standard JDBC writer.
+ * Writes computation results to SQL Server. The rows go through the {@link TableWriter}, so the write method
+ * (batched INSERTs or bulk copy) is the one chosen in application.yml.
  * <ul>
  *   <li>Whole table (FULL, all entities): TRUNCATE, then append directly to the table.</li>
  *   <li>A slice (UPDATE month and/or one entity): append to a staging table, then delete the old slice
@@ -32,23 +32,12 @@ public class JdbcOutputWriter {
 
     private final DataSource dataSource;
     private final JdbcTemplate jdbc;
-    private final IoProperties io;
-    private final String url;
-    private final String username;
-    private final String password;
+    private final TableWriter tableWriter;
 
-    public JdbcOutputWriter(DataSource dataSource,
-                            JdbcTemplate jdbc,
-                            IoProperties io,
-                            @Value("${spring.datasource.url}") String url,
-                            @Value("${spring.datasource.username}") String username,
-                            @Value("${spring.datasource.password}") String password) {
+    public JdbcOutputWriter(DataSource dataSource, JdbcTemplate jdbc, TableWriter tableWriter) {
         this.dataSource = dataSource;
         this.jdbc = jdbc;
-        this.io = io;
-        this.url = url;
-        this.username = username;
-        this.password = password;
+        this.tableWriter = tableWriter;
     }
 
     /** Writes the rows and returns how many rows the target table received. */
@@ -56,7 +45,7 @@ public class JdbcOutputWriter {
         boolean wholeTable = scope.period() == null && scope.entity() == null;
         if (wholeTable) {
             jdbc.execute("TRUNCATE TABLE " + table.name());
-            append(rows, table.name());
+            tableWriter.append(rows, table.name());
             Long count = jdbc.queryForObject("SELECT COUNT_BIG(*) FROM " + table.name(), Long.class);
             return count == null ? 0 : count;
         }
@@ -64,24 +53,10 @@ public class JdbcOutputWriter {
         // Same columns as the target, no indexes: created once, emptied before and after each use.
         jdbc.execute("IF OBJECT_ID('" + staging + "', 'U') IS NULL SELECT TOP 0 * INTO " + staging + " FROM " + table.name());
         jdbc.execute("TRUNCATE TABLE " + staging);
-        append(rows, staging);
+        tableWriter.append(rows, staging);
         long inserted = replaceSlice(table, staging, scope);
         jdbc.execute("TRUNCATE TABLE " + staging);
         return inserted;
-    }
-
-    private void append(Dataset<Row> rows, String target) {
-        rows.write()
-                .format("jdbc")
-                .option("url", url)
-                .option("user", username)
-                .option("password", password)
-                .option("dbtable", target)
-                .option("batchsize", io.batchSize())
-                // Each partition writes on its own connection: this caps the parallel connections per table.
-                .option("numPartitions", io.writePartitions())
-                .mode(SaveMode.Append)
-                .save();
     }
 
     private long replaceSlice(OutputTable table, String staging, RunScope scope) {

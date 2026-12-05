@@ -187,7 +187,8 @@ Main application settings (`ledger-app/src/main/resources/application.yml`):
 | `ledger.orchestration.serial-below-heap-mb` | 2048     | below this JVM heap, run one at a time          |
 | `ledger.orchestration.force-serial`       | false      | always one at a time (benchmarks)               |
 | `ledger.io.read-partitions`               | 6          | parallel JDBC reads of the journal lines        |
-| `ledger.io.write-partitions`              | 4          | JDBC connections per output table               |
+| `ledger.io.write-method`                  | bulk-copy  | how rows are written: `jdbc-batch` or `bulk-copy` |
+| `ledger.io.write-partitions`              | 4          | JDBC connections per table (`jdbc-batch` only)  |
 | `ledger.io.batch-size`                    | 10000      | rows per insert batch                           |
 | `ledger.spark.master`                     | local[6]   | Spark worker threads                            |
 
@@ -207,7 +208,7 @@ ledger-app ──► ledger-batch ──► ledger-api
 .
 ├── pom.xml                         parent: versions, Spark JVM options, module list
 ├── ledger-api                      contract, plain Java: LedgerComputation, RunResources, RunScope, log markers
-├── ledger-etl                      Spark: SparkSession, generator, source cache, 4 computations (+ SQL), writer
+├── ledger-etl                      Spark: SparkSession, generator, source cache, 4 computations (+ SQL), writers
 ├── ledger-batch                    Spring Batch: job, checks, parallel runner and policy, audit (+ output schema)
 ├── ledger-app                      entry point, application.yml, profiles, executable jar
 ├── docker-compose.yml              SQL Server + init container
@@ -270,6 +271,18 @@ What the numbers say:
 - Small data on one laptop is the hardest case for parallelism. The next scenarios (10 million lines, fewer
   cores) show whether the gap grows or shrinks.
 
+**First test: loading the source data** (generator, 1.06 million journal lines into a table with its primary key
+and one secondary index; single runs, to be repeated with the method above)
+
+| Writer                                                          | Writers per table | Time   | Rows per second |
+|-----------------------------------------------------------------|-------------------|--------|-----------------|
+| Spark JDBC writer, batched INSERTs (10,000 rows per batch)      | 4                 | 258 s  | about 4,100     |
+| Same writer, driver bulk copy (`useBulkCopyForBatchInsert=true`) | 1                 | 47 s   | about 22,700    |
+| Same writer, driver bulk copy                                   | 4                 | fails with error 4891 | - |
+
+One bulk writer beats four batched-INSERT writers by about 5 times: the write protocol matters more than the
+number of writers. `ledger.io.write-method` switches between the two, for the generator and the job outputs.
+
 ## Design notes
 
 - **Log4j2 instead of Logback.** Spark is built on Log4j2; using Logback as well would put two SLF4J bindings on
@@ -307,6 +320,16 @@ What the numbers say:
   status to the process exit code.
 - **Tasklets without a transaction manager.** Spring Batch 6 makes the transaction manager optional for tasklet
   steps. The job uses that: no database transaction stays open around work that can take minutes.
+- **Two write strategies, chosen in `application.yml`.** `ledger.io.write-method` picks how rows reach SQL
+  Server, for the generator and the job outputs alike (Strategy pattern): `JdbcBatchWrite` sends batched INSERTs
+  over several connections, `DriverBulkCopyWrite` turns on the driver's bulk copy (`useBulkCopyForBatchInsert`)
+  with one connection per table. `TableWriter` picks the strategy at startup and fails at once if none matches;
+  a new way of writing is one new class.
+- **Why bulk copy uses one connection per table.** With four writers on the same table, the driver's bulk copy
+  failed with error 4891 ("Insert bulk failed due to a schema change"): a bulk insert cannot be recompiled, and
+  parallel loads into a freshly created table with indexes change its statistics. One writer is still about 5
+  times faster than four batched-INSERT writers. Parallel bulk loads need heap tables without indexes and a table
+  lock, with the indexes built afterwards: that is the planned bulk copy writer, a third strategy.
 - **Row counts from the database.** After a load, rows are counted with `COUNT_BIG(*)` in SQL Server instead of
   `Dataset.count()`, which would compute the whole dataset a second time.
 - **Virtual threads.** The computation threads spend almost all their time waiting for Spark and SQL Server,
@@ -343,7 +366,8 @@ What the numbers say:
 - [x] Parallel orchestration step: bounded, fail-fast, serial fallback
 - [x] FULL and UPDATE modes with Spark's JDBC writer
 - [x] Unit tests for the runner and the policy, with fake computations (no Spark)
-- [ ] SQL Server bulk copy writer
+- [x] Write strategies chosen in `application.yml`: batched INSERTs or the driver's bulk copy
+- [ ] Third write strategy, own SQL Server bulk copy writer: heap tables, table lock, parallel loads, indexes built afterwards
 - [ ] Integration tests: Testcontainers, fault injection
 - [ ] Benchmarks
 - [ ] Observability: JSON logs, metrics and traces with OpenTelemetry (one span per computation, to see them overlap)
