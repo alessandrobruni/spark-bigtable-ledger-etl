@@ -14,7 +14,6 @@ import org.apache.spark.sql.SparkSession;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ClassPathResource;
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.stereotype.Service;
 
@@ -34,18 +33,15 @@ public class SourceDataGenerator {
 
     private final SparkSession spark;
     private final DataSource dataSource;
-    private final JdbcTemplate jdbc;
     private final GeneratorProperties properties;
     private final TableWriter tableWriter;
 
     public SourceDataGenerator(SparkSession spark,
                                DataSource dataSource,
-                               JdbcTemplate jdbc,
                                GeneratorProperties properties,
                                TableWriter tableWriter) {
         this.spark = spark;
         this.dataSource = dataSource;
-        this.jdbc = jdbc;
         this.properties = properties;
         this.tableWriter = tableWriter;
     }
@@ -83,9 +79,8 @@ public class SourceDataGenerator {
     /** Appends a dataset to an existing table and logs the speed, with the write method in use. */
     private void load(Dataset<Row> data, String table) {
         long start = System.nanoTime();
-        tableWriter.append(data, table);
-        // Count on the database, not with data.count(): Spark would compute the dataset a second time.
-        long rows = jdbc.queryForObject("SELECT COUNT_BIG(*) FROM " + table, Long.class);
+        // Rows counted on the database, not with data.count(): Spark would compute the dataset a second time.
+        long rows = tableWriter.append(data, table);
         double seconds = (System.nanoTime() - start) / 1e9;
         log.info(MILESTONE, "Loaded {}: {} rows in {} s ({} rows/s, {})",
                 table, rows, String.format("%.1f", seconds), Math.round(rows / seconds), tableWriter.method());

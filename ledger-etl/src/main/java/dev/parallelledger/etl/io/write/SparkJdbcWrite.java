@@ -29,8 +29,9 @@ abstract class SparkJdbcWrite implements WriteStrategy {
         return applicationUrl;
     }
 
-    /** Connections that write one table at the same time: each Spark partition writes on its own connection. */
-    protected abstract int writers();
+    /** Each Spark partition writes on its own connection, so this is also the number of write partitions. */
+    @Override
+    public abstract int writers();
 
     @Override
     public final void append(Dataset<Row> rows, String table) {

@@ -22,7 +22,7 @@ public class JdbcBatchWrite extends SparkJdbcWrite {
     }
 
     @Override
-    protected int writers() {
+    public int writers() {
         return io.writePartitions();
     }
 }

@@ -45,9 +45,7 @@ public class JdbcOutputWriter {
         boolean wholeTable = scope.period() == null && scope.entity() == null;
         if (wholeTable) {
             jdbc.execute("TRUNCATE TABLE " + table.name());
-            tableWriter.append(rows, table.name());
-            Long count = jdbc.queryForObject("SELECT COUNT_BIG(*) FROM " + table.name(), Long.class);
-            return count == null ? 0 : count;
+            return tableWriter.append(rows, table.name());   // rows counted on the database
         }
         String staging = table.name() + "_staging";
         // Same columns as the target, no indexes: created once, emptied before and after each use.

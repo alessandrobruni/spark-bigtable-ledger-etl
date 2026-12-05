@@ -30,10 +30,22 @@ class TableWriterTest {
         }
 
         @Override
+        public int writers() {
+            return 1;
+        }
+
+        @Override
         public void append(Dataset<Row> rows, String table) {
             tables.add(table);
         }
     }
+
+    /** Remembers what was recorded, and pretends the table now has 42 rows. */
+    private final List<String> recorded = new ArrayList<>();
+    private final WriteAudit audit = (method, writers, table, durationMs) -> {
+        recorded.add(method + " " + table);
+        return 42;
+    };
 
     private static IoProperties config(WriteMethod method) {
         return new IoProperties(6, 10000, 4, 10000, method);
@@ -44,19 +56,22 @@ class TableWriterTest {
         FakeStrategy batch = new FakeStrategy(WriteMethod.JDBC_BATCH);
         FakeStrategy bulk = new FakeStrategy(WriteMethod.BULK_COPY);
 
-        TableWriter writer = new TableWriter(List.of(batch, bulk), config(WriteMethod.BULK_COPY));
-        writer.append(null, "out.trial_balance");
+        TableWriter writer = new TableWriter(List.of(batch, bulk), config(WriteMethod.BULK_COPY), audit);
+        long rows = writer.append(null, "out.trial_balance");
 
         assertThat(writer.method()).isEqualTo(WriteMethod.BULK_COPY);
         assertThat(bulk.tables).containsExactly("out.trial_balance");
         assertThat(batch.tables).isEmpty();
+        // Every write is recorded, with the method that did it.
+        assertThat(recorded).containsExactly("BULK_COPY out.trial_balance");
+        assertThat(rows).isEqualTo(42);
     }
 
     @Test
     void failsAtStartupWhenNoStrategyMatches() {
         List<WriteStrategy> onlyBatch = List.of(new FakeStrategy(WriteMethod.JDBC_BATCH));
 
-        assertThatThrownBy(() -> new TableWriter(onlyBatch, config(WriteMethod.BULK_COPY)))
+        assertThatThrownBy(() -> new TableWriter(onlyBatch, config(WriteMethod.BULK_COPY), audit))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("BULK_COPY");
     }

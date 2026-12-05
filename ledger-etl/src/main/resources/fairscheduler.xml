@@ -26,4 +26,9 @@
         <weight>1</weight>
         <minShare>1</minShare>
     </pool>
+    <pool name="journal-line-eur">
+        <schedulingMode>FIFO</schedulingMode>
+        <weight>1</weight>
+        <minShare>1</minShare>
+    </pool>
 </allocations>

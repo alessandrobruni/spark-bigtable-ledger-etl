@@ -78,7 +78,13 @@ public class SparkSourceData implements RunResources {
                 : lines.where(lines.col("entry_date").geq(java.sql.Date.valueOf(scope.periodStart())));
         periodLines.createOrReplaceTempView("ledger_period_lines");
 
-        // count() fills the cache now, in this thread: the computation threads then only read it.
+        // count() fills every cache now, in this thread: the computation threads then only read them.
+        // It also gives Spark the real size of each table. A cache that is not filled yet has no known size,
+        // so Spark takes it as very large: it then broadcast the 1M journal lines to join them with the
+        // small fx table, and the result had a single partition (one writer for 1M rows).
+        spark.table("ledger_entities").count();
+        spark.table("ledger_accounts").count();
+        spark.table("ledger_fx").count();
         long rows = lines.count();
         log.info(MILESTONE, "Source data cached: {} journal lines for {} in {} s",
                 rows, scope.describe(), String.format("%.1f", (System.nanoTime() - start) / 1e9));

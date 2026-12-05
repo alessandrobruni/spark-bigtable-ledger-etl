@@ -53,6 +53,23 @@ CREATE TABLE out.vat_summary (
     vat_due           DECIMAL(19, 4) NOT NULL  -- output_vat - input_vat
 );
 
+-- Every journal line with its amount in EUR at the daily rate: the detail-level fact table (about 1 million rows).
+IF OBJECT_ID('out.journal_line_eur', 'U') IS NULL
+CREATE TABLE out.journal_line_eur (
+    period_month   DATE           NOT NULL,   -- first day of the month of entry_date
+    line_id        BIGINT         NOT NULL,
+    entry_id       BIGINT         NOT NULL,
+    entry_date     DATE           NOT NULL,
+    entity_id      SMALLINT       NOT NULL,
+    account_id     INT            NOT NULL,
+    side           CHAR(1)        NOT NULL,   -- D = debit, C = credit
+    currency_code  CHAR(3)        NOT NULL,
+    amount         DECIMAL(19, 4) NOT NULL,   -- in the line's currency
+    rate_to_eur    DECIMAL(18, 8) NOT NULL,   -- daily rate of entry_date
+    amount_eur     DECIMAL(19, 4) NOT NULL,
+    vat_rate       DECIMAL(5, 2)  NULL
+);
+
 -- One row per computation and run: what was written and how long it took.
 IF OBJECT_ID('out.job_audit', 'U') IS NULL
 CREATE TABLE out.job_audit (

@@ -12,6 +12,9 @@ public interface WriteStrategy {
     /** The value of ledger.io.write-method that selects this strategy. */
     WriteMethod method();
 
+    /** Connections that write one table at the same time. */
+    int writers();
+
     /** Appends the rows to the table. The table must already exist. */
     void append(Dataset<Row> rows, String table);
 }

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Benchmark: the FULL job in parallel and in series, alternating, N runs per mode (default 5).
+# Benchmark: the FULL job in four modes, alternating, N runs per mode (default 5):
+# parallel or serial computations, each with the jdbc-batch and the bulk-copy write method.
 # Same steps as benchmark.cmd, for Linux, macOS and Git Bash.
 # Usage, from the repository root:
 #   bash scripts/benchmark.sh [runs]              run the benchmark, then print the report
@@ -27,17 +28,19 @@ SESSION="$(date +%Y%m%d-%H%M%S)"              # one label for all the runs of th
 LOGS="target/benchmark/$SESSION"
 mkdir -p "$LOGS"
 
-run() {  # mode label, force-serial value, run number
-    echo "  run $3/$RUNS $1"
+run() {  # mode label, force-serial value, write method, run number
+    echo "  run $4/$RUNS $1"
     sh ./mvnw -q spring-boot:run \
-        -Dspring-boot.run.arguments="mode=FULL bench=$1 bench.session=$SESSION --ledger.orchestration.force-serial=$2" \
-        > "$LOGS/$1-$3.log" 2>&1 || { echo "Benchmark stopped: a run failed. See $LOGS/$1-$3.log"; exit 1; }
+        -Dspring-boot.run.arguments="mode=FULL bench=$1 bench.session=$SESSION --ledger.orchestration.force-serial=$2 --ledger.io.write-method=$3" \
+        > "$LOGS/$1-$4.log" 2>&1 || { echo "Benchmark stopped: a run failed. See $LOGS/$1-$4.log"; exit 1; }
 }
 
 echo "Benchmark $SESSION: $RUNS runs per mode, alternating. Logs in $LOGS"
 for i in $(seq 1 "$RUNS"); do
-    run parallel false "$i"
-    run serial true "$i"
+    run parallel-jdbc false jdbc-batch "$i"
+    run serial-jdbc true jdbc-batch "$i"
+    run parallel-bulk false bulk-copy "$i"
+    run serial-bulk true bulk-copy "$i"
 done
 
 echo

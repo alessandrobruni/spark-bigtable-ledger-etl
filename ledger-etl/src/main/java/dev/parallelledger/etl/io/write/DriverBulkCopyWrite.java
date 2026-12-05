@@ -32,7 +32,7 @@ public class DriverBulkCopyWrite extends SparkJdbcWrite {
     }
 
     @Override
-    protected int writers() {
+    public int writers() {
         return 1;
     }
 }
