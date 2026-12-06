@@ -1,5 +1,7 @@
 # spark-bigtable-ledger-etl
 
+[![build](https://github.com/alessandrobruni/spark-bigtable-ledger-etl/actions/workflows/build.yml/badge.svg)](https://github.com/alessandrobruni/spark-bigtable-ledger-etl/actions/workflows/build.yml)
+
 > **Built on [spark-parallel-ledger-etl](https://github.com/alessandrobruni/spark-parallel-ledger-etl)**: the same
 > parallel pipeline into SQL Server, plus a **Bigtable serving table** filled by a sixth computation and read by key
 > (module `ledger-bigtable`, local emulator). The two projects use separate Docker containers and databases.
@@ -537,7 +539,7 @@ faster reading of the sources, indexes created before vs after loading, FULL vs 
 - [x] Third write strategy, own SQL Server bulk copy writer: table lock, parallel loads on heap tables
 - [x] Detail-level output (1 million rows), to compare the write methods on real volume
 - [x] Benchmarks: serial vs parallel with the three write strategies, five runs per mode
-- [ ] CI with GitHub Actions
+- [x] CI with GitHub Actions: build and tests on every push
 - [ ] Integration tests: Testcontainers, fault injection
 - [ ] Generator: source tables loaded as heaps, primary keys and indexes built afterwards
 - [ ] Benchmarks: 10 million lines, fewer cores, faster reading of the sources
