@@ -12,7 +12,7 @@ with the monthly balance of every account, readable by key in milliseconds (see
 It is a portfolio project about **explicit Java concurrency around a data pipeline**: bounded parallelism,
 fail-fast cancellation, a serial fallback policy, and benchmarks that anyone can reproduce.
 
-![Pipeline: source data, checks in order, five calculations in parallel on one SparkSession, every write through the write strategy chosen at startup (batched INSERTs, driver bulk copy or own parallel bulk copy), report and audit](docs/images/pipeline.svg)
+![Pipeline: source data, checks in order, six calculations in parallel on one SparkSession: five write to SQL Server through the write strategy chosen at startup, the sixth to Bigtable; report and audit](docs/images/pipeline.svg)
 
 > **Status: work in progress.** The job runs end to end, with unit tests and reproducible benchmarks.
 > What comes next is in the [Roadmap](#roadmap).
@@ -65,7 +65,7 @@ and when running them one after another is actually faster.
 
 ## Architecture
 
-![Architecture: a JVM with Spring Batch and Spark, and SQL Server in Docker, on one laptop](docs/images/architecture.svg)
+![Architecture: a JVM with Spring Batch, Spark and the Bigtable client, and SQL Server and the Bigtable emulator in Docker, on one laptop](docs/images/architecture.svg)
 
 - One `SparkSession` (local mode) shared by all computations.
 - Sources are read once from SQL Server with a partitioned JDBC read and cached in Spark memory.
