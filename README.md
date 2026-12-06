@@ -1,7 +1,13 @@
-# spark-parallel-ledger-etl
+# spark-bigtable-ledger-etl
+
+> **Built on [spark-parallel-ledger-etl](https://github.com/alessandrobruni/spark-parallel-ledger-etl)**: the same
+> parallel pipeline into SQL Server, plus a **Bigtable serving table** filled by a sixth computation and read by key
+> (module `ledger-bigtable`, local emulator). The two projects use separate Docker containers and databases.
 
 A Spring Batch job that runs five independent accounting computations **in parallel on a single Apache Spark
-session** and writes the results to SQL Server.
+session** and writes the results to SQL Server. Optionally a sixth computation fills a **Bigtable serving table**
+with the monthly balance of every account, readable by key in milliseconds (see
+[Bigtable serving table](#bigtable-serving-table)).
 
 It is a portfolio project about **explicit Java concurrency around a data pipeline**: bounded parallelism,
 fail-fast cancellation, a serial fallback policy, and benchmarks that anyone can reproduce.
@@ -14,8 +20,8 @@ fail-fast cancellation, a serial fallback policy, and benchmarks that anyone can
 ## At a glance
 
 FULL run on one laptop: 1.06 million journal lines, five computations, the million-row detail output included
-(night of 5-6 December 2026: median of four runs per mode, after one warm-up run; details in
-[Benchmarks](#benchmarks)).
+(night of 5-6 December 2026, Bigtable computation off: median of four runs per mode, after one warm-up run;
+details in [Benchmarks](#benchmarks)).
 
 <sub><i>warm-up -> the first run of each mode fills the SQL Server and OS caches; it is left out, so the medians compare runs on warm data.</i></sub>
 
@@ -134,6 +140,73 @@ sequenceDiagram
   the driver's `SQLServerBulkCopy` API, a table lock and several connections on a heap (`parallel-bulk-copy`,
   the default).
 
+## Bigtable serving table
+
+SQL Server stays the system of record. Next to it, the job can fill a Bigtable table with the monthly balance of
+every account, for the kind of read an API makes: *"the history of account 4000 of entity IT01"*, in one request
+and a few milliseconds. Everything runs locally on the Bigtable emulator; no Google Cloud account is needed.
+
+```text
+step 4: ParallelComputationRunner (unchanged)
+ ├─ journal-line-eur ──► SQL Server
+ ├─ balance-sheet    ──► SQL Server
+ ├─ trial-balance    ──► SQL Server
+ ├─ income-statement ──► SQL Server
+ ├─ vat-summary      ──► SQL Server
+ └─ account-balances ──► Bigtable    only with ledger.bigtable.enabled=true
+```
+
+- **A sixth computation, nothing else changes.** The job collects every `LedgerComputation` bean, so
+  `AccountBalances` simply joins the others: same limit and order, its own FAIR pool, cancellation by job tag,
+  fail-fast, a row in `out.job_audit`. The runner does not know that it writes somewhere else.
+- **Computation and destination are separate.** `SparkComputation` keeps the pool, the job tag and the timing,
+  and leaves `compute()` and `write()` to the subclasses: `SqlServerComputation` writes with the configured write
+  strategy, `BigtableComputation` writes to Bigtable.
+- **The Google libraries stay in one module.** `ledger-bigtable` is the only module that depends on them; the
+  application imports Google's BOM so that gRPC and protobuf come in versions tested together.
+
+**Data model**
+
+| Part | Value | Why |
+|------|-------|-----|
+| Row key | `IT01#4000#2025-11` (entity, account, month) | a prefix scan on `IT01#4000#` returns every month of the account, already in order |
+| Column family | `b`, one version per cell | a rerun writes the same keys and replaces the values |
+| Cells | `debit_eur`, `credit_eur`, `balance_eur`, `line_count`, as text | readable in any tool; the amounts are converted at the month-end rate, as in the trial balance |
+
+- **The key never starts with the date.** Bigtable stores rows sorted by key and splits the table into ranges
+  served by different nodes. With the month first, all the writes of a run would go to the same range (a
+  hotspot on one node); entity and account first spread them, and match the read the API makes.
+- **One version per cell, and reads that ask for the latest.** Old versions disappear only when Bigtable runs its
+  garbage collection, so a read right after a rerun can still see them: the reads use a
+  `cellsPerColumn(1)` filter.
+- **Writes in parallel, like the bulk copy writer.** Each Spark partition opens its own client and sends the
+  rows through a `Batcher`, which groups them into bulk requests; `close()` waits and fails if any row failed.
+- **UPDATE writes only the month's keys.** FULL rewrites every key; keys that no longer exist in the source are
+  not deleted (dropping the table's rows first would be the next step).
+- **Fails at startup, with a clear message.** The table is created when the application starts, if missing.
+  If Bigtable cannot be reached, the application stops before the job with *"Bigtable emulator not reachable at
+  127.0.0.1:8086. Start it with: docker compose --profile bigtable up -d"*.
+
+**Try it**
+
+```bash
+docker compose --profile bigtable up -d        # SQL Server + the Bigtable emulator
+./mvnw spring-boot:run -Dspring-boot.run.arguments="mode=FULL --ledger.bigtable.enabled=true"
+./mvnw spring-boot:run -Dspring-boot.run.profiles=lookup -Dspring-boot.run.arguments="entity=IT01 account=4000"
+```
+
+The `lookup` profile prints the history of one account and exits (the job does not run):
+
+```text
+Balance history of IT01#4000: 24 months
+IT01#4000#2025-01   balance_eur=...   credit_eur=...   debit_eur=...   line_count=...
+IT01#4000#2025-02   ...
+```
+
+**Real Bigtable:** set `ledger.bigtable.emulator-host` to empty and `project-id` / `instance-id` to a real
+instance. Credentials come from the environment (Application Default Credentials, for example
+`gcloud auth application-default login`); no key file goes in the repository.
+
 ## Tech stack
 
 | Component       | Version                     |
@@ -143,6 +216,7 @@ sequenceDiagram
 | Spring Batch    | 6.0                         |
 | Apache Spark    | 4.2.1 (Scala 2.13, local mode) |
 | SQL Server      | 2022 CU27, in Docker        |
+| Bigtable        | Java client via Google Cloud libraries BOM 26.89.0; emulator from Google Cloud CLI 594.0.0, in Docker |
 | Build           | Maven 3.9.11 via Maven Wrapper |
 
 ## Getting started
@@ -152,7 +226,7 @@ Prerequisites: **JDK 25** (25.0.3 or later) and **Docker Desktop**. Maven is not
 ```bash
 cp .env.example .env          # Windows cmd: copy .env.example .env   - then change the passwords
 docker compose up -d          # SQL Server + one-shot init: database, schemas, application login
-./mvnw verify                 # build and unit tests, no database needed   - Windows cmd: mvnw.cmd verify
+./mvnw verify                 # build and tests; the Bigtable test starts the emulator in Docker   - Windows cmd: mvnw.cmd verify
 ```
 
 Then generate the source data once and run the job, as below.
@@ -213,6 +287,7 @@ Local settings live in `.env` (git-ignored), read by both Docker Compose and Spr
 | `SQLSERVER_CPUS`            | CPU limit of the SQL Server container                |
 | `SQLSERVER_MEM_LIMIT`       | Memory limit of the SQL Server container             |
 | `SQLSERVER_MEMORY_LIMIT_MB` | SQL Server's own memory cap, below the container limit |
+| `BIGTABLE_EMULATOR_TAG`     | Bigtable emulator image tag (default `594.0.0-emulators`) |
 
 Main application settings (`ledger-app/src/main/resources/application.yml`):
 
@@ -227,17 +302,22 @@ Main application settings (`ledger-app/src/main/resources/application.yml`):
 | `ledger.io.fetch-size`                    | 10000      | rows per round trip when reading                |
 | `ledger.io.batch-size`                    | 10000      | rows per batch when writing                     |
 | `ledger.spark.master`                     | local[6]   | Spark worker threads                            |
+| `ledger.bigtable.enabled`                 | false      | add the Bigtable computation                    |
+| `ledger.bigtable.emulator-host`           | 127.0.0.1:8086 | emulator address; empty for the real Bigtable |
+| `ledger.bigtable.project-id`, `instance-id`, `table` | ledger-local, ledger, account_balances | where the serving table lives |
 
 ## Project structure
 
-Four Maven modules. The dependency direction is the point: **the batch module has no Spark dependency**.
+Five Maven modules. The dependency direction is the point: **the batch module has no Spark dependency**, and
+only the bigtable module sees the Google libraries.
 It runs computations through the `LedgerComputation` interface; the Spark implementations live in the etl
 module, and the app module wires them together. So the concurrency logic can be unit-tested with fake
 computations, without starting Spark, and Maven rejects any accidental import across the boundary.
 
 ```text
 ledger-app ──► ledger-batch ──► ledger-api
-     └───────► ledger-etl ────► ledger-api
+     ├───────► ledger-etl ────► ledger-api
+     └───────► ledger-bigtable ──► ledger-etl
 ```
 
 ```text
@@ -245,6 +325,7 @@ ledger-app ──► ledger-batch ──► ledger-api
 ├── pom.xml                         parent: versions, Spark JVM options, module list
 ├── ledger-api                      contract, plain Java: LedgerComputation, RunResources, RunScope, log markers
 ├── ledger-etl                      Spark: SparkSession, generator, source cache, 5 computations (+ SQL), write strategies
+├── ledger-bigtable                 Bigtable serving table: AccountBalances computation, partition writer, lookup
 ├── ledger-batch                    Spring Batch: job, checks, parallel runner and policy, audit (+ output schema)
 ├── ledger-app                      entry point, application.yml, profiles, executable jar
 ├── docker-compose.yml              SQL Server + init container
@@ -368,7 +449,7 @@ faster reading of the sources, indexes created before vs after loading, FULL vs 
   by the job's verification steps instead.
 - **Batch metadata in its own schema, created with READ COMMITTED.** Keeps framework tables apart from data and
   avoids deadlocks on the metadata tables when job executions are created concurrently on SQL Server.
-- **Four modules, one rule.** `ledger-api` is the contract between the batch and the Spark side and stays small:
+- **Five modules, one rule.** `ledger-api` is the contract between the batch and the Spark side and stays small:
   only what both need. Library modules depend on plain Spring jars, not starters, so logging and
   auto-configuration are chosen in one place, the app module.
 - **One shared `SparkSession`.** Created once as a Spring bean and stopped on shutdown. Spark accepts jobs from
@@ -460,7 +541,9 @@ faster reading of the sources, indexes created before vs after loading, FULL vs 
 - [ ] Integration tests: Testcontainers, fault injection
 - [ ] Generator: source tables loaded as heaps, primary keys and indexes built afterwards
 - [ ] Benchmarks: 10 million lines, fewer cores, faster reading of the sources
+- [x] Bigtable serving table on the local emulator: a sixth computation, row key design, lookup command
 - [ ] Observability: JSON logs, metrics and traces with OpenTelemetry (one span per computation, to see them overlap)
+- [ ] Pub/Sub: publish a "balances ready" event when the job completes
 
 ## License
 

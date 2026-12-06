@@ -43,7 +43,7 @@ if "%SESSION%"=="" (
     exit /b 1
 )
 set "SQLCMDPASSWORD=%APP_DB_PASSWORD%"
-docker exec -i -e SQLCMDPASSWORD ledger-sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U ledger_app -C -d ledger -W -s "|" -v SESSION="%SESSION%" -i /dev/stdin < scripts\benchmark-report.sql
+docker exec -i -e SQLCMDPASSWORD bt-ledger-sqlserver /opt/mssql-tools18/bin/sqlcmd -S localhost -U ledger_app -C -d ledger -W -s "|" -v SESSION="%SESSION%" -i /dev/stdin < scripts\benchmark-report.sql
 exit /b %errorlevel%
 
 rem Arguments: mode label, force-serial value, write method, run number.

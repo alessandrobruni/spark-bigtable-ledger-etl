@@ -31,4 +31,10 @@
         <weight>1</weight>
         <minShare>1</minShare>
     </pool>
+    <!-- Used only when the Bigtable module is enabled. -->
+    <pool name="account-balances">
+        <schedulingMode>FIFO</schedulingMode>
+        <weight>1</weight>
+        <minShare>1</minShare>
+    </pool>
 </allocations>

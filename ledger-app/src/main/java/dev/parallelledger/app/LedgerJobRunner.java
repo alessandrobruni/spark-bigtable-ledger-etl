@@ -25,7 +25,7 @@ import static dev.parallelledger.api.logging.LogMarkers.MILESTONE;
  * The process exit code is 0 only when the job completes.
  */
 @Component
-@Profile("!generate")
+@Profile("!generate & !lookup")
 class LedgerJobRunner implements ApplicationRunner, ExitCodeGenerator {
 
     private static final Logger log = LoggerFactory.getLogger(LedgerJobRunner.class);

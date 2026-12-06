@@ -13,7 +13,7 @@ report() {  # session label
     # In Git Bash on Windows, MSYS_NO_PATHCONV and MSYS2_ARG_CONV_EXCL stop the shell from turning the
     # container paths below (/opt/..., /dev/stdin) into Windows paths. They do nothing on Linux and macOS.
     MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' SQLCMDPASSWORD="$APP_DB_PASSWORD" \
-        docker exec -i -e SQLCMDPASSWORD ledger-sqlserver \
+        docker exec -i -e SQLCMDPASSWORD bt-ledger-sqlserver \
         /opt/mssql-tools18/bin/sqlcmd -S localhost -U ledger_app -C -d ledger -W -s "|" -v SESSION="$1" -i /dev/stdin \
         < scripts/benchmark-report.sql
 }

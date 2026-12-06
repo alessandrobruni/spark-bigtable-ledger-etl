@@ -11,7 +11,7 @@ import dev.parallelledger.etl.io.OutputTable;
 
 /** Debit and credit totals per month, entity and account. */
 @Component
-public class TrialBalance extends SparkComputation {
+public class TrialBalance extends SqlServerComputation {
 
     private static final OutputTable TABLE = new OutputTable("out.trial_balance", "period_month", RunScope::periodStart);
 

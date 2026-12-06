@@ -1,0 +1,5 @@
+# Profile "lookup": prints the balance history of one account from Bigtable, then the application exits.
+# The ETL job does not run: LedgerJobRunner is not active with this profile.
+ledger:
+  bigtable:
+    enabled: true

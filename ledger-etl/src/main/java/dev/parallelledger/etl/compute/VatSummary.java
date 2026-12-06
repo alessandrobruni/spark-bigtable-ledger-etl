@@ -11,7 +11,7 @@ import dev.parallelledger.etl.io.OutputTable;
 
 /** VAT collected on sales and paid on purchases, per month, entity and rate. */
 @Component
-public class VatSummary extends SparkComputation {
+public class VatSummary extends SqlServerComputation {
 
     private static final OutputTable TABLE = new OutputTable("out.vat_summary", "period_month", RunScope::periodStart);
 

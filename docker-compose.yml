@@ -1,10 +1,10 @@
-name: parallel-ledger-etl
+name: spark-bigtable-ledger-etl
 
 services:
   sqlserver:
     # Fixed tag: everyone gets the same SQL Server build, and benchmarks do not change when "latest" moves.
     image: mcr.microsoft.com/mssql/server:${SQLSERVER_IMAGE_TAG:-2022-CU27-GDR2-ubuntu-22.04}
-    container_name: ledger-sqlserver
+    container_name: bt-ledger-sqlserver
     environment:
       ACCEPT_EULA: "Y"
       MSSQL_PID: Developer
@@ -39,6 +39,16 @@ services:
       - -c
       - /opt/mssql-tools18/bin/sqlcmd -C -S sqlserver -U sa -P "$$MSSQL_SA_PASSWORD" -b -v APP_PASSWORD="$$APP_DB_PASSWORD" -i /init/init.sql
     restart: "no"
+
+  # Local Bigtable for the serving table. Starts only with: docker compose --profile bigtable up -d
+  bigtable-emulator:
+    image: gcr.io/google.com/cloudsdktool/google-cloud-cli:${BIGTABLE_EMULATOR_TAG:-594.0.0-emulators}
+    container_name: bt-ledger-bigtable
+    profiles: ["bigtable"]
+    command: ["gcloud", "beta", "emulators", "bigtable", "start", "--host-port=0.0.0.0:8086"]
+    ports:
+      - "8086:8086"
+    mem_limit: 1g
 
 volumes:
   sqlserver-data:

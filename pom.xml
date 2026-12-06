@@ -12,16 +12,18 @@
     </parent>
 
     <groupId>dev.parallelledger</groupId>
-    <artifactId>spark-parallel-ledger-etl</artifactId>
+    <artifactId>spark-bigtable-ledger-etl</artifactId>
     <version>0.1.0-SNAPSHOT</version>
     <packaging>pom</packaging>
-    <name>spark-parallel-ledger-etl</name>
-    <description>Spring Batch job that runs independent Spark computations in parallel and bulk-loads SQL Server</description>
+    <name>spark-bigtable-ledger-etl</name>
+    <description>Spring Batch job that runs independent Spark computations in parallel, bulk-loads SQL Server and serves balances from Bigtable</description>
 
-    <!-- Dependency direction: app -> batch -> api, app -> etl -> api. Batch and etl never see each other. -->
+    <!-- Dependency direction: app -> batch -> api, app -> etl -> api, app -> bigtable -> etl.
+         Batch and etl never see each other; only the bigtable module sees the Google libraries. -->
     <modules>
         <module>ledger-api</module>
         <module>ledger-etl</module>
+        <module>ledger-bigtable</module>
         <module>ledger-batch</module>
         <module>ledger-app</module>
     </modules>
@@ -35,6 +37,10 @@
              Both can live together, but Jackson 2 must match the version Spark was built with,
              otherwise jackson-module-scala refuses to start. Check with: mvnw dependency:tree -->
         <jackson-2-bom.version>2.21.2</jackson-2-bom.version>
+
+        <!-- Google Cloud client libraries (Bigtable, gRPC, protobuf) in versions tested together.
+             Imported only by the modules that use them (ledger-bigtable, ledger-app), not by all. -->
+        <google-cloud-libraries-bom.version>26.89.0</google-cloud-libraries-bom.version>
 
         <!-- Spark on Java 17+ needs access to JDK internals (same list Spark uses in its launcher). -->
         <spark.jvm.args>
@@ -76,6 +82,11 @@
             <dependency>
                 <groupId>dev.parallelledger</groupId>
                 <artifactId>ledger-batch</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>dev.parallelledger</groupId>
+                <artifactId>ledger-bigtable</artifactId>
                 <version>${project.version}</version>
             </dependency>
             <dependency>

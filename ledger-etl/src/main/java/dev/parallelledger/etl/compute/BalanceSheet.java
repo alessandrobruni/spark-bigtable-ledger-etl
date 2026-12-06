@@ -14,7 +14,7 @@ import static org.apache.spark.sql.functions.lit;
 
 /** Cumulative assets, liabilities and equity at each month end. */
 @Component
-public class BalanceSheet extends SparkComputation {
+public class BalanceSheet extends SqlServerComputation {
 
     private static final OutputTable TABLE =
             new OutputTable("out.balance_sheet", "period_end", scope -> scope.period().atEndOfMonth());

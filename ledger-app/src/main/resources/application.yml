@@ -1,6 +1,6 @@
 spring:
   application:
-    name: spark-parallel-ledger-etl
+    name: spark-bigtable-ledger-etl
 
   # Read the same .env used by docker compose, so passwords live in one place.
   config:
@@ -74,6 +74,16 @@ ledger:
     write-method: parallel-bulk-copy
     write-partitions: 4      # parallel connections per table (jdbc-batch and parallel-bulk-copy)
     batch-size: 10000        # rows per batch when writing
+
+  # Bigtable serving table with the monthly account balances (module ledger-bigtable).
+  # Local emulator: docker compose --profile bigtable up -d, then run with --ledger.bigtable.enabled=true
+  bigtable:
+    enabled: false
+    project-id: ledger-local     # any value works with the emulator
+    instance-id: ledger
+    table: account_balances
+    # 127.0.0.1, not localhost: "localhost" can resolve to the IPv6 address first.
+    emulator-host: 127.0.0.1:8086   # empty: the real Bigtable, with Application Default Credentials
 
   orchestration:
     max-concurrent: 3        # computations running (and writing to SQL Server) at the same time

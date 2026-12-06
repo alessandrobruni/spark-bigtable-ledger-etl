@@ -14,7 +14,7 @@ import dev.parallelledger.etl.io.OutputTable;
  * about 1 million rows in FULL mode, while the other computations write only aggregates.
  */
 @Component
-public class JournalLineEur extends SparkComputation {
+public class JournalLineEur extends SqlServerComputation {
 
     private static final OutputTable TABLE = new OutputTable("out.journal_line_eur", "period_month", RunScope::periodStart);
 

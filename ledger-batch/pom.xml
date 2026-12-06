@@ -6,7 +6,7 @@
 
     <parent>
         <groupId>dev.parallelledger</groupId>
-        <artifactId>spark-parallel-ledger-etl</artifactId>
+        <artifactId>spark-bigtable-ledger-etl</artifactId>
         <version>0.1.0-SNAPSHOT</version>
     </parent>
 
